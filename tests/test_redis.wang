@@ -1,0 +1,23 @@
+import "../src/lib.wang" as redis;
+
+@test
+fn resp_encoder_uses_bulk_strings() {
+    assert_eq(redis.resp_encode(["PING"]), "*1\r\n$4\r\nPING\r\n");
+    assert_eq(redis.resp_encode(["GET", "player:1"]), "*2\r\n$3\r\nGET\r\n$8\r\nplayer:1\r\n");
+}
+
+@test
+fn resp_decoder_handles_scalars() {
+    assert_eq(json.as_string(redis.resp_decode("+OK\r\n")), "OK");
+    assert_eq(json.as_i64(redis.resp_decode(":42\r\n")), 42);
+    assert_eq(json.as_string(redis.resp_decode("$3\r\nbar\r\n")), "bar");
+    assert_eq(json.type(redis.resp_decode("$-1\r\n")), "null");
+}
+
+@test
+fn resp_decoder_handles_arrays() {
+    let reply = redis.resp_decode("*2\r\n$3\r\nfoo\r\n:7\r\n");
+    assert_eq(json.type(reply), "array");
+    assert_eq(json.as_string(json.get(reply, "[0]")), "foo");
+    assert_eq(json.as_i64(json.get(reply, "[1]")), 7);
+}

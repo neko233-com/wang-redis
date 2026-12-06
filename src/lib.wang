@@ -1,0 +1,267 @@
+// wang-redis — a small RESP2 Redis client built on Wang's native TCP API.
+//
+// Scope: connect, AUTH, SELECT, PING, GET/SET/DEL/EXISTS/INCR, hashes,
+// lists, and PUBLISH. This is a protocol client, not a Redis server.
+// Native interpreter and AOT both use net.tcp_*; Wasm must not import it.
+
+pub class RedisClient {
+    handle: i64,
+    buffer: string,
+
+    pub fn command(args: [string]) -> json {
+        let payload: string = resp_encode(args);
+        net.tcp_send(self.handle, payload);
+        return self.read_reply();
+    }
+
+    pub fn ping() -> string {
+        return json.as_string(self.command(["PING"]));
+    }
+
+    pub fn auth(password: string) -> string {
+        return json.as_string(self.command(["AUTH", password]));
+    }
+
+    pub fn select(database: i64) -> string {
+        return json.as_string(self.command(["SELECT", to_string(database)]));
+    }
+
+    pub fn get(key: string) -> string {
+        let value: json = self.command(["GET", key]);
+        if json.type(value) == "null" {
+            return "";
+        }
+        return json.as_string(value);
+    }
+
+    pub fn set(key: string, value: string) -> bool {
+        return json.as_string(self.command(["SET", key, value])) == "OK";
+    }
+
+    pub fn set_ex(key: string, value: string, seconds: i64) -> bool {
+        return json.as_string(self.command(["SET", key, value, "EX", to_string(seconds)])) == "OK";
+    }
+
+    pub fn del(key: string) -> i64 {
+        return json.as_i64(self.command(["DEL", key]));
+    }
+
+    pub fn exists(key: string) -> i64 {
+        return json.as_i64(self.command(["EXISTS", key]));
+    }
+
+    pub fn incr(key: string) -> i64 {
+        return json.as_i64(self.command(["INCR", key]));
+    }
+
+    pub fn hset(key: string, field: string, value: string) -> i64 {
+        return json.as_i64(self.command(["HSET", key, field, value]));
+    }
+
+    pub fn hget(key: string, field: string) -> string {
+        let value: json = self.command(["HGET", key, field]);
+        if json.type(value) == "null" {
+            return "";
+        }
+        return json.as_string(value);
+    }
+
+    pub fn lpush(key: string, value: string) -> i64 {
+        return json.as_i64(self.command(["LPUSH", key, value]));
+    }
+
+    pub fn lrange(key: string, start: i64, stop: i64) -> List<string> {
+        let value: json = self.command(["LRANGE", key, to_string(start), to_string(stop)]);
+        let out: List<string> = list.new();
+        if json.type(value) == "array" {
+            let n: i64 = json.len(value);
+            var i: i64 = 0;
+            while i < n {
+                out.push(json.as_string(json.get(value, "[" + to_string(i) + "]")));
+                i += 1;
+            }
+        }
+        return out;
+    }
+
+    pub fn publish(channel: string, message: string) -> i64 {
+        return json.as_i64(self.command(["PUBLISH", channel, message]));
+    }
+
+    pub fn close() -> void {
+        net.close(self.handle);
+    }
+
+    fn read_reply() -> json {
+        let line: string = self.read_line();
+        if line == "" {
+            panic("redis: empty reply");
+        }
+        let kind: string = line.substr(0, 1);
+        let body: string = line.substr(1, line.len() - 1);
+        if kind == "+" {
+            return json.from_string(body);
+        }
+        if kind == "-" {
+            panic("redis error: " + body);
+        }
+        if kind == ":" {
+            return json.from_i64(parse_i64(body));
+        }
+        if kind == "$" {
+            let length: i64 = parse_i64(body);
+            if length < 0 {
+                return json.null();
+            }
+            let data: string = self.read_exact(length);
+            let _: string = self.read_exact(2);
+            return json.from_string(data);
+        }
+        if kind == "*" {
+            let count: i64 = parse_i64(body);
+            let out: json = json.array();
+            var i: i64 = 0;
+            while i < count {
+                json.push(out, self.read_reply());
+                i += 1;
+            }
+            return out;
+        }
+        panic("redis: unknown reply `" + line + "`");
+        return json.null();
+    }
+
+    fn read_line() -> string {
+        while true {
+            let at: i64 = self.buffer.index_of("\r\n");
+            if at >= 0 {
+                let line: string = self.buffer.substr(0, at as i32);
+                self.buffer = self.buffer.substr((at + 2) as i32, (self.buffer.len() - at - 2) as i32);
+                return line;
+            }
+            let chunk: string = net.tcp_recv(self.handle, 4096);
+            if chunk == "" {
+                panic("redis: connection closed");
+            }
+            self.buffer += chunk;
+        }
+        return "";
+    }
+
+    fn read_exact(count: i64) -> string {
+        while self.buffer.len() < count {
+            let chunk: string = net.tcp_recv(self.handle, 4096);
+            if chunk == "" {
+                panic("redis: connection closed");
+            }
+            self.buffer += chunk;
+        }
+        let out: string = self.buffer.substr(0, count as i32);
+        self.buffer = self.buffer.substr(count as i32, (self.buffer.len() - count) as i32);
+        return out;
+    }
+}
+
+pub fn connect(host: string, port: i32) -> RedisClient {
+    let handle: i64 = net.tcp_connect(host + ":" + to_string(port));
+    net.set_timeout(handle, 5000);
+    return new RedisClient { handle: handle, buffer: "" };
+}
+
+pub fn connect_url(url: string) -> RedisClient {
+    let text: string = url.trim();
+    var rest: string = text;
+    if text.starts_with("redis://") {
+        rest = text.substr(8, text.len() - 8);
+    }
+    var host: string = "127.0.0.1";
+    var port: i32 = 6379;
+    if rest.contains(":") {
+        let parts: [string] = rest.split(":");
+        host = parts[0];
+        port = parse_i32(parts[1]);
+    } else {
+        host = rest;
+    }
+    return connect(host, port);
+}
+
+pub fn resp_encode(args: [string]) -> string {
+    var out: string = "*" + to_string(args.len()) + "\r\n";
+    var i: i64 = 0;
+    while i < args.len() {
+        let arg: string = args[i];
+        let bytes: i64 = crypto.hex_encode(arg).len() / 2;
+        out += "$" + to_string(bytes) + "\r\n" + arg + "\r\n";
+        i += 1;
+    }
+    return out;
+}
+
+// Offline decoder, useful for tests and for proxies that already have a
+// complete reply buffer. The streaming client above does not use it.
+pub class RespCursor {
+    text: string,
+    index: i64,
+}
+
+pub fn resp_decode(text: string) -> json {
+    let cursor = new RespCursor { text: text, index: 0 };
+    return resp_decode_at(cursor);
+}
+
+fn resp_decode_at(cursor: RespCursor) -> json {
+    let line: string = resp_line(cursor);
+    let kind: string = line.substr(0, 1);
+    let body: string = line.substr(1, line.len() - 1);
+    if kind == "+" {
+        return json.from_string(body);
+    }
+    if kind == "-" {
+        return json.from_string("ERR:" + body);
+    }
+    if kind == ":" {
+        return json.from_i64(parse_i64(body));
+    }
+    if kind == "$" {
+        let length: i64 = parse_i64(body);
+        if length < 0 {
+            return json.null();
+        }
+        let data: string = resp_take(cursor, length);
+        let _: string = resp_take(cursor, 2);
+        return json.from_string(data);
+    }
+    if kind == "*" {
+        let count: i64 = parse_i64(body);
+        let out: json = json.array();
+        var i: i64 = 0;
+        while i < count {
+            json.push(out, resp_decode_at(cursor));
+            i += 1;
+        }
+        return out;
+    }
+    panic("redis: unknown RESP line `" + line + "`");
+    return json.null();
+}
+
+fn resp_line(cursor: RespCursor) -> string {
+    let tail: string = cursor.text.substr(cursor.index as i32, (cursor.text.len() - cursor.index) as i32);
+    let at: i64 = tail.index_of("\r\n");
+    if at < 0 {
+        panic("redis: incomplete RESP line");
+    }
+    let line: string = tail.substr(0, at as i32);
+    cursor.index = cursor.index + at + 2;
+    return line;
+}
+
+fn resp_take(cursor: RespCursor, count: i64) -> string {
+    if cursor.index + count > cursor.text.len() {
+        panic("redis: incomplete RESP payload");
+    }
+    let out: string = cursor.text.substr(cursor.index as i32, count as i32);
+    cursor.index += count;
+    return out;
+}

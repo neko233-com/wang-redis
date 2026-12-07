@@ -5,8 +5,8 @@
 // Native interpreter and AOT both use net.tcp_*; Wasm must not import it.
 
 pub class RedisClient {
-    handle: i64,
-    buffer: string,
+    handle: int64;
+    buffer: string;
 
     pub fn command(args: [string]) -> json {
         let payload: string = resp_encode(args);
@@ -22,7 +22,7 @@ pub class RedisClient {
         return json.as_string(self.command(["AUTH", password]));
     }
 
-    pub fn select(database: i64) -> string {
+    pub fn select(database: int64) -> string {
         return json.as_string(self.command(["SELECT", to_string(database)]));
     }
 
@@ -38,23 +38,23 @@ pub class RedisClient {
         return json.as_string(self.command(["SET", key, value])) == "OK";
     }
 
-    pub fn set_ex(key: string, value: string, seconds: i64) -> bool {
+    pub fn set_ex(key: string, value: string, seconds: int64) -> bool {
         return json.as_string(self.command(["SET", key, value, "EX", to_string(seconds)])) == "OK";
     }
 
-    pub fn del(key: string) -> i64 {
+    pub fn del(key: string) -> int64 {
         return json.as_i64(self.command(["DEL", key]));
     }
 
-    pub fn exists(key: string) -> i64 {
+    pub fn exists(key: string) -> int64 {
         return json.as_i64(self.command(["EXISTS", key]));
     }
 
-    pub fn incr(key: string) -> i64 {
+    pub fn incr(key: string) -> int64 {
         return json.as_i64(self.command(["INCR", key]));
     }
 
-    pub fn hset(key: string, field: string, value: string) -> i64 {
+    pub fn hset(key: string, field: string, value: string) -> int64 {
         return json.as_i64(self.command(["HSET", key, field, value]));
     }
 
@@ -66,16 +66,16 @@ pub class RedisClient {
         return json.as_string(value);
     }
 
-    pub fn lpush(key: string, value: string) -> i64 {
+    pub fn lpush(key: string, value: string) -> int64 {
         return json.as_i64(self.command(["LPUSH", key, value]));
     }
 
-    pub fn lrange(key: string, start: i64, stop: i64) -> List<string> {
+    pub fn lrange(key: string, start: int64, stop: int64) -> List<string> {
         let value: json = self.command(["LRANGE", key, to_string(start), to_string(stop)]);
         let out: List<string> = list.new();
         if json.type(value) == "array" {
-            let n: i64 = json.len(value);
-            var i: i64 = 0;
+            let n: int64 = json.len(value);
+            var i: int64 = 0;
             while i < n {
                 out.push(json.as_string(json.get(value, "[" + to_string(i) + "]")));
                 i += 1;
@@ -84,7 +84,7 @@ pub class RedisClient {
         return out;
     }
 
-    pub fn publish(channel: string, message: string) -> i64 {
+    pub fn publish(channel: string, message: string) -> int64 {
         return json.as_i64(self.command(["PUBLISH", channel, message]));
     }
 
@@ -109,7 +109,7 @@ pub class RedisClient {
             return json.from_i64(parse_i64(body));
         }
         if kind == "$" {
-            let length: i64 = parse_i64(body);
+            let length: int64 = parse_i64(body);
             if length < 0 {
                 return json.null();
             }
@@ -118,9 +118,9 @@ pub class RedisClient {
             return json.from_string(data);
         }
         if kind == "*" {
-            let count: i64 = parse_i64(body);
+            let count: int64 = parse_i64(body);
             let out: json = json.array();
-            var i: i64 = 0;
+            var i: int64 = 0;
             while i < count {
                 json.push(out, self.read_reply());
                 i += 1;
@@ -133,10 +133,10 @@ pub class RedisClient {
 
     fn read_line() -> string {
         while true {
-            let at: i64 = self.buffer.index_of("\r\n");
+            let at: int64 = self.buffer.index_of("\r\n");
             if at >= 0 {
-                let line: string = self.buffer.substr(0, at as i32);
-                self.buffer = self.buffer.substr((at + 2) as i32, (self.buffer.len() - at - 2) as i32);
+                let line: string = self.buffer.substr(0, at as int32);
+                self.buffer = self.buffer.substr((at + 2) as int32, (self.buffer.len() - at - 2) as int32);
                 return line;
             }
             let chunk: string = net.tcp_recv(self.handle, 4096);
@@ -148,7 +148,7 @@ pub class RedisClient {
         return "";
     }
 
-    fn read_exact(count: i64) -> string {
+    fn read_exact(count: int64) -> string {
         while self.buffer.len() < count {
             let chunk: string = net.tcp_recv(self.handle, 4096);
             if chunk == "" {
@@ -156,14 +156,14 @@ pub class RedisClient {
             }
             self.buffer += chunk;
         }
-        let out: string = self.buffer.substr(0, count as i32);
-        self.buffer = self.buffer.substr(count as i32, (self.buffer.len() - count) as i32);
+        let out: string = self.buffer.substr(0, count as int32);
+        self.buffer = self.buffer.substr(count as int32, (self.buffer.len() - count) as int32);
         return out;
     }
 }
 
-pub fn connect(host: string, port: i32) -> RedisClient {
-    let handle: i64 = net.tcp_connect(host + ":" + to_string(port));
+pub fn connect(host: string, port: int32) -> RedisClient {
+    let handle: int64 = net.tcp_connect(host + ":" + to_string(port));
     net.set_timeout(handle, 5000);
     return new RedisClient { handle: handle, buffer: "" };
 }
@@ -175,7 +175,7 @@ pub fn connect_url(url: string) -> RedisClient {
         rest = text.substr(8, text.len() - 8);
     }
     var host: string = "127.0.0.1";
-    var port: i32 = 6379;
+    var port: int32 = 6379;
     if rest.contains(":") {
         let parts: [string] = rest.split(":");
         host = parts[0];
@@ -188,10 +188,10 @@ pub fn connect_url(url: string) -> RedisClient {
 
 pub fn resp_encode(args: [string]) -> string {
     var out: string = "*" + to_string(args.len()) + "\r\n";
-    var i: i64 = 0;
+    var i: int64 = 0;
     while i < args.len() {
         let arg: string = args[i];
-        let bytes: i64 = crypto.hex_encode(arg).len() / 2;
+        let bytes: int64 = crypto.hex_encode(arg).len() / 2;
         out += "$" + to_string(bytes) + "\r\n" + arg + "\r\n";
         i += 1;
     }
@@ -201,8 +201,8 @@ pub fn resp_encode(args: [string]) -> string {
 // Offline decoder, useful for tests and for proxies that already have a
 // complete reply buffer. The streaming client above does not use it.
 pub class RespCursor {
-    text: string,
-    index: i64,
+    text: string;
+    index: int64;
 }
 
 pub fn resp_decode(text: string) -> json {
@@ -224,7 +224,7 @@ fn resp_decode_at(cursor: RespCursor) -> json {
         return json.from_i64(parse_i64(body));
     }
     if kind == "$" {
-        let length: i64 = parse_i64(body);
+        let length: int64 = parse_i64(body);
         if length < 0 {
             return json.null();
         }
@@ -233,9 +233,9 @@ fn resp_decode_at(cursor: RespCursor) -> json {
         return json.from_string(data);
     }
     if kind == "*" {
-        let count: i64 = parse_i64(body);
+        let count: int64 = parse_i64(body);
         let out: json = json.array();
-        var i: i64 = 0;
+        var i: int64 = 0;
         while i < count {
             json.push(out, resp_decode_at(cursor));
             i += 1;
@@ -247,21 +247,21 @@ fn resp_decode_at(cursor: RespCursor) -> json {
 }
 
 fn resp_line(cursor: RespCursor) -> string {
-    let tail: string = cursor.text.substr(cursor.index as i32, (cursor.text.len() - cursor.index) as i32);
-    let at: i64 = tail.index_of("\r\n");
+    let tail: string = cursor.text.substr(cursor.index as int32, (cursor.text.len() - cursor.index) as int32);
+    let at: int64 = tail.index_of("\r\n");
     if at < 0 {
         panic("redis: incomplete RESP line");
     }
-    let line: string = tail.substr(0, at as i32);
+    let line: string = tail.substr(0, at as int32);
     cursor.index = cursor.index + at + 2;
     return line;
 }
 
-fn resp_take(cursor: RespCursor, count: i64) -> string {
+fn resp_take(cursor: RespCursor, count: int64) -> string {
     if cursor.index + count > cursor.text.len() {
         panic("redis: incomplete RESP payload");
     }
-    let out: string = cursor.text.substr(cursor.index as i32, count as i32);
+    let out: string = cursor.text.substr(cursor.index as int32, count as int32);
     cursor.index += count;
     return out;
 }

@@ -149,15 +149,25 @@ pub class RedisClient {
     }
 
     fn ReadExact(count: int64) -> string {
-        while (self.buffer.Len() < count) {
+        while ((self.buffer.AsBytes().Len() as int64) < count) {
             let chunk: string = Net.TcpRecv(self.handle, 4096);
             if (chunk == "") {
                 Panic("redis: connection closed");
             }
             self.buffer += chunk;
         }
-        let out: string = self.buffer.Substr(0, count as int32);
-        self.buffer = self.buffer.Substr(count as int32, (self.buffer.Len() - count) as int32);
+        var chars: int32 = 0;
+        var bytes: int64 = 0;
+        while (chars < self.buffer.Len() && bytes < count) {
+            let unit: string = self.buffer.Substr(chars, 1);
+            bytes += unit.AsBytes().Len() as int64;
+            chars += 1;
+        }
+        if (bytes != count) {
+            Panic("redis: bulk reply split a UTF-8 sequence");
+        }
+        let out: string = self.buffer.Substr(0, chars);
+        self.buffer = self.buffer.Substr(chars, self.buffer.Len() - chars);
         return out;
     }
 }

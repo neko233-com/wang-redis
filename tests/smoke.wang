@@ -1,16 +1,16 @@
 import "../src/lib.wang" as redis;
 
 fn main() {
-    io.println(redis.RespEncode(["GET", "player:1"]));
-    io.println(redis.RespDecode("+OK\r\n"));
-    io.println(redis.RespDecode(":42\r\n"));
-    io.println(redis.RespDecode("$3\r\nbar\r\n"));
+    Io.Println(redis.RespEncode(["GET", "player:1"]));
+    Io.Println(redis.RespDecode("+OK\r\n"));
+    Io.Println(redis.RespDecode(":42\r\n"));
+    Io.Println(redis.RespDecode("$3\r\nbar\r\n"));
 
     let reply = redis.RespDecode("*2\r\n$3\r\nfoo\r\n:7\r\n");
-    io.println(Json.Type(reply));
-    io.println(Json.AsString(Json.Get(reply, "[0]")));
-    io.println(Json.AsI64(Json.Get(reply, "[1]")));
+    Io.Println(Json.Type(reply));
+    Io.Println(Json.AsString(Json.Get(reply, "[0]")));
+    Io.Println(Json.AsI64(Json.Get(reply, "[1]")));
 
     let err = redis.RespDecode("-ERR no such key\r\n");
-    io.println(Json.AsString(err));
+    Io.Println(Json.AsString(err));
 }

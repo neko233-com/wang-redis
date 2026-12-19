@@ -8,191 +8,191 @@ pub class RedisClient {
     handle: int64;
     buffer: string;
 
-    pub fn command(args: [string]) -> json {
-        let payload: string = resp_encode(args);
-        net.tcp_send(self.handle, payload);
-        return self.read_reply();
+    pub fn Command(args: [string]) -> json {
+        let payload: string = RespEncode(args);
+        Net.TcpSend(self.handle, payload);
+        return self.ReadReply();
     }
 
-    pub fn ping() -> string {
-        return json.as_string(self.command(["PING"]));
+    pub fn Ping() -> string {
+        return Json.AsString(self.Command(["PING"]));
     }
 
-    pub fn auth(password: string) -> string {
-        return json.as_string(self.command(["AUTH", password]));
+    pub fn Auth(password: string) -> string {
+        return Json.AsString(self.Command(["AUTH", password]));
     }
 
-    pub fn select(database: int64) -> string {
-        return json.as_string(self.command(["SELECT", to_string(database)]));
+    pub fn Select(database: int64) -> string {
+        return Json.AsString(self.Command(["SELECT", ToString(database)]));
     }
 
-    pub fn get(key: string) -> string {
-        let value: json = self.command(["GET", key]);
-        if json.type(value) == "null" {
+    pub fn Get(key: string) -> string {
+        let value: json = self.Command(["GET", key]);
+        if (Json.Type(value) == "null") {
             return "";
         }
-        return json.as_string(value);
+        return Json.AsString(value);
     }
 
-    pub fn set(key: string, value: string) -> bool {
-        return json.as_string(self.command(["SET", key, value])) == "OK";
+    pub fn Set(key: string, value: string) -> bool {
+        return Json.AsString(self.Command(["SET", key, value])) == "OK";
     }
 
-    pub fn set_ex(key: string, value: string, seconds: int64) -> bool {
-        return json.as_string(self.command(["SET", key, value, "EX", to_string(seconds)])) == "OK";
+    pub fn SetEx(key: string, value: string, seconds: int64) -> bool {
+        return Json.AsString(self.Command(["SET", key, value, "EX", ToString(seconds)])) == "OK";
     }
 
-    pub fn del(key: string) -> int64 {
-        return json.as_i64(self.command(["DEL", key]));
+    pub fn Del(key: string) -> int64 {
+        return Json.AsI64(self.Command(["DEL", key]));
     }
 
-    pub fn exists(key: string) -> int64 {
-        return json.as_i64(self.command(["EXISTS", key]));
+    pub fn Exists(key: string) -> int64 {
+        return Json.AsI64(self.Command(["EXISTS", key]));
     }
 
-    pub fn incr(key: string) -> int64 {
-        return json.as_i64(self.command(["INCR", key]));
+    pub fn Incr(key: string) -> int64 {
+        return Json.AsI64(self.Command(["INCR", key]));
     }
 
-    pub fn hset(key: string, field: string, value: string) -> int64 {
-        return json.as_i64(self.command(["HSET", key, field, value]));
+    pub fn Hset(key: string, field: string, value: string) -> int64 {
+        return Json.AsI64(self.Command(["HSET", key, field, value]));
     }
 
-    pub fn hget(key: string, field: string) -> string {
-        let value: json = self.command(["HGET", key, field]);
-        if json.type(value) == "null" {
+    pub fn Hget(key: string, field: string) -> string {
+        let value: json = self.Command(["HGET", key, field]);
+        if (Json.Type(value) == "null") {
             return "";
         }
-        return json.as_string(value);
+        return Json.AsString(value);
     }
 
-    pub fn lpush(key: string, value: string) -> int64 {
-        return json.as_i64(self.command(["LPUSH", key, value]));
+    pub fn Lpush(key: string, value: string) -> int64 {
+        return Json.AsI64(self.Command(["LPUSH", key, value]));
     }
 
-    pub fn lrange(key: string, start: int64, stop: int64) -> List<string> {
-        let value: json = self.command(["LRANGE", key, to_string(start), to_string(stop)]);
-        let out: List<string> = list.new();
-        if json.type(value) == "array" {
-            let n: int64 = json.len(value);
+    pub fn Lrange(key: string, start: int64, stop: int64) -> List<string> {
+        let value: json = self.Command(["LRANGE", key, ToString(start), ToString(stop)]);
+        let out: List<string> = List.New();
+        if (Json.Type(value) == "array") {
+            let n: int64 = Json.Len(value);
             var i: int64 = 0;
-            while i < n {
-                out.push(json.as_string(json.get(value, "[" + to_string(i) + "]")));
+            while (i < n) {
+                out.Push(Json.AsString(Json.Get(value, "[" + ToString(i) + "]")));
                 i += 1;
             }
         }
         return out;
     }
 
-    pub fn publish(channel: string, message: string) -> int64 {
-        return json.as_i64(self.command(["PUBLISH", channel, message]));
+    pub fn Publish(channel: string, message: string) -> int64 {
+        return Json.AsI64(self.Command(["PUBLISH", channel, message]));
     }
 
-    pub fn close() -> void {
-        net.close(self.handle);
+    pub fn Close() -> void {
+        Net.Close(self.handle);
     }
 
-    fn read_reply() -> json {
-        let line: string = self.read_line();
-        if line == "" {
-            panic("redis: empty reply");
+    fn ReadReply() -> json {
+        let line: string = self.ReadLine();
+        if (line == "") {
+            Panic("redis: empty reply");
         }
-        let kind: string = line.substr(0, 1);
-        let body: string = line.substr(1, line.len() - 1);
-        if kind == "+" {
-            return json.from_string(body);
+        let kind: string = line.Substr(0, 1);
+        let body: string = line.Substr(1, line.Len() - 1);
+        if (kind == "+") {
+            return Json.FromString(body);
         }
-        if kind == "-" {
-            panic("redis error: " + body);
+        if (kind == "-") {
+            Panic("redis error: " + body);
         }
-        if kind == ":" {
-            return json.from_i64(parse_i64(body));
+        if (kind == ":") {
+            return Json.FromI64(ParseI64(body));
         }
-        if kind == "$" {
-            let length: int64 = parse_i64(body);
-            if length < 0 {
-                return json.null();
+        if (kind == "$") {
+            let length: int64 = ParseI64(body);
+            if (length < 0) {
+                return Json.Null();
             }
-            let data: string = self.read_exact(length);
-            let _: string = self.read_exact(2);
-            return json.from_string(data);
+            let data: string = self.ReadExact(length);
+            let _: string = self.ReadExact(2);
+            return Json.FromString(data);
         }
-        if kind == "*" {
-            let count: int64 = parse_i64(body);
-            let out: json = json.array();
+        if (kind == "*") {
+            let count: int64 = ParseI64(body);
+            let out: json = Json.Array();
             var i: int64 = 0;
-            while i < count {
-                json.push(out, self.read_reply());
+            while (i < count) {
+                Json.Push(out, self.ReadReply());
                 i += 1;
             }
             return out;
         }
-        panic("redis: unknown reply `" + line + "`");
-        return json.null();
+        Panic("redis: unknown reply `" + line + "`");
+        return Json.Null();
     }
 
-    fn read_line() -> string {
-        while true {
-            let at: int64 = self.buffer.index_of("\r\n");
-            if at >= 0 {
-                let line: string = self.buffer.substr(0, at as int32);
-                self.buffer = self.buffer.substr((at + 2) as int32, (self.buffer.len() - at - 2) as int32);
+    fn ReadLine() -> string {
+        while (true) {
+            let at: int64 = self.buffer.IndexOf("\r\n");
+            if (at >= 0) {
+                let line: string = self.buffer.Substr(0, at as int32);
+                self.buffer = self.buffer.Substr((at + 2) as int32, (self.buffer.Len() - at - 2) as int32);
                 return line;
             }
-            let chunk: string = net.tcp_recv(self.handle, 4096);
-            if chunk == "" {
-                panic("redis: connection closed");
+            let chunk: string = Net.TcpRecv(self.handle, 4096);
+            if (chunk == "") {
+                Panic("redis: connection closed");
             }
             self.buffer += chunk;
         }
         return "";
     }
 
-    fn read_exact(count: int64) -> string {
-        while self.buffer.len() < count {
-            let chunk: string = net.tcp_recv(self.handle, 4096);
-            if chunk == "" {
-                panic("redis: connection closed");
+    fn ReadExact(count: int64) -> string {
+        while (self.buffer.Len() < count) {
+            let chunk: string = Net.TcpRecv(self.handle, 4096);
+            if (chunk == "") {
+                Panic("redis: connection closed");
             }
             self.buffer += chunk;
         }
-        let out: string = self.buffer.substr(0, count as int32);
-        self.buffer = self.buffer.substr(count as int32, (self.buffer.len() - count) as int32);
+        let out: string = self.buffer.Substr(0, count as int32);
+        self.buffer = self.buffer.Substr(count as int32, (self.buffer.Len() - count) as int32);
         return out;
     }
 }
 
-pub fn connect(host: string, port: int32) -> RedisClient {
-    let handle: int64 = net.tcp_connect(host + ":" + to_string(port));
-    net.set_timeout(handle, 5000);
+pub fn Connect(host: string, port: int32) -> RedisClient {
+    let handle: int64 = Net.TcpConnect(host + ":" + ToString(port));
+    Net.SetTimeout(handle, 5000);
     return new RedisClient { handle: handle, buffer: "" };
 }
 
-pub fn connect_url(url: string) -> RedisClient {
-    let text: string = url.trim();
+pub fn ConnectUrl(url: string) -> RedisClient {
+    let text: string = url.Trim();
     var rest: string = text;
-    if text.starts_with("redis://") {
-        rest = text.substr(8, text.len() - 8);
+    if (text.StartsWith("redis://")) {
+        rest = text.Substr(8, text.Len() - 8);
     }
     var host: string = "127.0.0.1";
     var port: int32 = 6379;
-    if rest.contains(":") {
-        let parts: [string] = rest.split(":");
+    if (rest.Contains(":")) {
+        let parts: [string] = rest.Split(":");
         host = parts[0];
-        port = parse_i32(parts[1]);
+        port = ParseI32(parts[1]);
     } else {
         host = rest;
     }
-    return connect(host, port);
+    return Connect(host, port);
 }
 
-pub fn resp_encode(args: [string]) -> string {
-    var out: string = "*" + to_string(args.len()) + "\r\n";
+pub fn RespEncode(args: [string]) -> string {
+    var out: string = "*" + ToString(args.Len()) + "\r\n";
     var i: int64 = 0;
-    while i < args.len() {
+    while (i < args.Len()) {
         let arg: string = args[i];
-        let bytes: int64 = crypto.hex_encode(arg).len() / 2;
-        out += "$" + to_string(bytes) + "\r\n" + arg + "\r\n";
+        let bytes: int64 = Crypto.HexEncode(arg).Len() / 2;
+        out += "$" + ToString(bytes) + "\r\n" + arg + "\r\n";
         i += 1;
     }
     return out;
@@ -205,63 +205,63 @@ pub class RespCursor {
     index: int64;
 }
 
-pub fn resp_decode(text: string) -> json {
+pub fn RespDecode(text: string) -> json {
     let cursor = new RespCursor { text: text, index: 0 };
-    return resp_decode_at(cursor);
+    return RespDecodeAt(cursor);
 }
 
-fn resp_decode_at(cursor: RespCursor) -> json {
-    let line: string = resp_line(cursor);
-    let kind: string = line.substr(0, 1);
-    let body: string = line.substr(1, line.len() - 1);
-    if kind == "+" {
-        return json.from_string(body);
+fn RespDecodeAt(cursor: RespCursor) -> json {
+    let line: string = RespLine(cursor);
+    let kind: string = line.Substr(0, 1);
+    let body: string = line.Substr(1, line.Len() - 1);
+    if (kind == "+") {
+        return Json.FromString(body);
     }
-    if kind == "-" {
-        return json.from_string("ERR:" + body);
+    if (kind == "-") {
+        return Json.FromString("ERR:" + body);
     }
-    if kind == ":" {
-        return json.from_i64(parse_i64(body));
+    if (kind == ":") {
+        return Json.FromI64(ParseI64(body));
     }
-    if kind == "$" {
-        let length: int64 = parse_i64(body);
-        if length < 0 {
-            return json.null();
+    if (kind == "$") {
+        let length: int64 = ParseI64(body);
+        if (length < 0) {
+            return Json.Null();
         }
-        let data: string = resp_take(cursor, length);
-        let _: string = resp_take(cursor, 2);
-        return json.from_string(data);
+        let data: string = RespTake(cursor, length);
+        let _: string = RespTake(cursor, 2);
+        return Json.FromString(data);
     }
-    if kind == "*" {
-        let count: int64 = parse_i64(body);
-        let out: json = json.array();
+    if (kind == "*") {
+        let count: int64 = ParseI64(body);
+        let out: json = Json.Array();
         var i: int64 = 0;
-        while i < count {
-            json.push(out, resp_decode_at(cursor));
+        while (i < count) {
+            Json.Push(out, RespDecodeAt(cursor));
             i += 1;
         }
         return out;
     }
-    panic("redis: unknown RESP line `" + line + "`");
-    return json.null();
+    Panic("redis: unknown RESP line `" + line + "`");
+    return Json.Null();
 }
 
-fn resp_line(cursor: RespCursor) -> string {
-    let tail: string = cursor.text.substr(cursor.index as int32, (cursor.text.len() - cursor.index) as int32);
-    let at: int64 = tail.index_of("\r\n");
-    if at < 0 {
-        panic("redis: incomplete RESP line");
+fn RespLine(cursor: RespCursor) -> string {
+    let tail: string = cursor.text.Substr(cursor.index as int32, (cursor.text.Len() - cursor.index) as int32);
+    let at: int64 = tail.IndexOf("\r\n");
+    if (at < 0) {
+        Panic("redis: incomplete RESP line");
     }
-    let line: string = tail.substr(0, at as int32);
+    let line: string = tail.Substr(0, at as int32);
     cursor.index = cursor.index + at + 2;
     return line;
 }
 
-fn resp_take(cursor: RespCursor, count: int64) -> string {
-    if cursor.index + count > cursor.text.len() {
-        panic("redis: incomplete RESP payload");
+fn RespTake(cursor: RespCursor, count: int64) -> string {
+    if (cursor.index + count > cursor.text.Len()) {
+        Panic("redis: incomplete RESP payload");
     }
-    let out: string = cursor.text.substr(cursor.index as int32, count as int32);
+    let out: string = cursor.text.Substr(cursor.index as int32, count as int32);
     cursor.index += count;
     return out;
 }

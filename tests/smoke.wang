@@ -1,16 +1,16 @@
 import "../src/lib.wang" as redis;
 
 fn main() {
-    io.println(redis.resp_encode(["GET", "player:1"]));
-    io.println(redis.resp_decode("+OK\r\n"));
-    io.println(redis.resp_decode(":42\r\n"));
-    io.println(redis.resp_decode("$3\r\nbar\r\n"));
+    io.println(redis.RespEncode(["GET", "player:1"]));
+    io.println(redis.RespDecode("+OK\r\n"));
+    io.println(redis.RespDecode(":42\r\n"));
+    io.println(redis.RespDecode("$3\r\nbar\r\n"));
 
-    let reply = redis.resp_decode("*2\r\n$3\r\nfoo\r\n:7\r\n");
-    io.println(json.type(reply));
-    io.println(json.as_string(json.get(reply, "[0]")));
-    io.println(json.as_i64(json.get(reply, "[1]")));
+    let reply = redis.RespDecode("*2\r\n$3\r\nfoo\r\n:7\r\n");
+    io.println(Json.Type(reply));
+    io.println(Json.AsString(Json.Get(reply, "[0]")));
+    io.println(Json.AsI64(Json.Get(reply, "[1]")));
 
-    let err = redis.resp_decode("-ERR no such key\r\n");
-    io.println(json.as_string(err));
+    let err = redis.RespDecode("-ERR no such key\r\n");
+    io.println(Json.AsString(err));
 }

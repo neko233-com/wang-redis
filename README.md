@@ -1,5 +1,7 @@
 # wang-redis
 
+English | [简体中文](README-CN.md)
+
 A small RESP2 Redis client built on Wang's native TCP API.
 
 Independent library. Native interpreter and AOT use `net.tcp_*`; Wasm must not

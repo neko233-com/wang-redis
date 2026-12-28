@@ -1,0 +1,64 @@
+import "../src/lib.wang" as redis;
+
+fn Port() -> int32 {
+    var result = Sys.OsEnv("WANG_REDIS_TEST_PORT");
+    Assert(Json.AsBool(Json.Get(result,"ok")));
+    return ParseI32(Json.AsString(Json.Get(result,"value")));
+}
+fn Prefix() -> string {
+    var result = Sys.OsEnv("WANG_REDIS_TEST_PREFIX");
+    Assert(Json.AsBool(Json.Get(result,"ok")));
+    var prefix = Json.AsString(Json.Get(result,"value"));
+    Assert(prefix.StartsWith("wang-lease-test-"));
+    return prefix;
+}
+@Test
+fn LeaseOwnershipAndFence()
+ {
+    var a = redis.Connect("127.0.0.1", Port());
+    var b = redis.Connect("127.0.0.1", Port());
+    var key = Prefix() + r#":{player1}:lease"#;
+    var fence = Prefix() + r#":{player1}:fence"#;
+    var tokenA = "owner-A-test-token-001";
+    var tokenB = "owner-B-test-token-002";
+    var first = redis.AcquireLease(a,key,fence,tokenA,60000);
+    Assert(first.Ok); Assert(first.Acquired); AssertEq(first.Fence,1);
+    var busy = redis.AcquireLease(b,key,fence,tokenB,60000);
+    Assert(busy.Ok); Assert(!busy.Acquired);
+    Assert(!redis.RenewLease(b,key,tokenB,60000).Applied);
+    Assert(!redis.ReleaseLease(b,key,tokenB).Applied);
+    Assert(redis.RenewLease(a,key,tokenA,120000).Applied);
+    var ttl = a.TryCommand(["PTTL",key]);
+    Assert(ttl.Ok); Assert(Json.AsI64(ttl.Value) > 60000);
+    Assert(redis.ReleaseLease(a,key,tokenA).Applied);
+    var second = redis.AcquireLease(b,key,fence,tokenB,60000);
+    Assert(second.Ok); Assert(second.Acquired); AssertEq(second.Fence,2);
+    Assert(!redis.ReleaseLease(a,key,tokenA).Applied);
+    Assert(!redis.RenewLease(a,key,tokenA,60000).Applied);
+    AssertEq(b.Get(key),tokenB);
+    Assert(redis.ReleaseLease(b,key,tokenB).Applied);
+    a.Close(); b.Close();
+}
+@Test
+fn FenceBeyondLuaExactInteger() {
+    var client = redis.Connect("127.0.0.1",Port());
+    var key = Prefix() + r#":{wide}:lease"#;
+    var fence = Prefix() + r#":{wide}:fence"#;
+    Assert(client.Set(fence,"9007199254740992"));
+    var result = redis.AcquireLease(client,key,fence,"owner-wide-test-001",60000);
+    Assert(result.Ok); Assert(result.Acquired); AssertEq(result.Fence,9007199254740993);
+    Assert(redis.ReleaseLease(client,key,"owner-wide-test-001").Applied);
+    client.Close();
+}
+@Test
+fn ClaimOnceUsesAtomicExpiry() {
+    var a = redis.Connect("127.0.0.1",Port());
+    var b = redis.Connect("127.0.0.1",Port());
+    var key = Prefix() + ":message:once-1";
+    var first = redis.ClaimOnce(a,key,60000);
+    Assert(first.Ok); Assert(first.Applied);
+    var duplicate = redis.ClaimOnce(b,key,60000);
+    Assert(duplicate.Ok); Assert(!duplicate.Applied);
+    Assert(Json.AsI64(a.TryCommand(["PTTL",key]).Value) > 0);
+    a.Close(); b.Close();
+}

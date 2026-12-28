@@ -305,3 +305,86 @@ pub fn RespDecode(text: string) -> json {
     if (!result.Ok) { Panic("redis: " + result.Error); }
     return result.Value;
 }
+
+// Single Redis-primary coordination. The caller owns token generation and must
+// use fencing at the downstream resource; this is not a consensus algorithm.
+pub class LeaseResult {
+    Ok: bool;
+    Acquired: bool;
+    Fence: int64;
+    Error: string;
+}
+pub class MutationResult {
+    Ok: bool;
+    Applied: bool;
+    Error: string;
+}
+fn LeaseFailure(code: string) -> LeaseResult {
+    return new LeaseResult { Ok: false, Acquired: false, Fence: 0, Error: code };
+}
+fn MutationFailure(code: string) -> MutationResult {
+    return new MutationResult { Ok: false, Applied: false, Error: code };
+}
+fn MutationSuccess(applied: bool) -> MutationResult {
+    return new MutationResult { Ok: true, Applied: applied, Error: "" };
+}
+fn ValidKey(key: string) -> bool {
+    var length = key.AsBytes().Len();
+    return length > 0 && length <= 512;
+}
+fn ValidToken(token: string) -> bool {
+    var length = token.AsBytes().Len();
+    return length >= 16 && length <= 256;
+}
+fn ValidTtl(ttlMs: int64) -> bool { return ttlMs > 0 && ttlMs <= 86400000; }
+
+// Keys must be reserved for this purpose (same hash slot in cluster deployments).
+// Return exact decimal fence bytes via GET, rather than Lua's double-valued
+// INCR return; this preserves all positive Redis INT64 fencing values.
+pub fn AcquireLease(client: RedisClient, key: string, fenceKey: string, ownerToken: string, ttlMs: int64) -> LeaseResult {
+    if (!ValidKey(key) || !ValidKey(fenceKey) || key == fenceKey || !ValidToken(ownerToken) || !ValidTtl(ttlMs)) { return LeaseFailure("invalid_lease_arguments"); }
+    var script = r#"if redis.call('EXISTS',KEYS[1]) ~= 0 then return false end
+redis.call('INCR',KEYS[2])
+local fence=redis.call('GET',KEYS[2])
+if string.sub(fence,1,1)=='-' or fence=='0' then return redis.error_reply('ERR invalid fencing counter') end
+redis.call('SET',KEYS[1],ARGV[1],'PX',ARGV[2])
+return fence"#;
+    var reply = client.TryCommand(["EVAL",script,"2",key,fenceKey,ownerToken,ToString(ttlMs)]);
+    if (!reply.Ok) { return LeaseFailure(reply.Error); }
+    if (Json.Type(reply.Value) == "null") { return new LeaseResult { Ok: true, Acquired: false, Fence: 0, Error: "" }; }
+    if (Json.Type(reply.Value) != "string") { return LeaseFailure("invalid_lease_reply"); }
+    var fence = ReadNumber(Json.AsString(reply.Value));
+    if (!fence.Ok || fence.Value <= 0) { return LeaseFailure("invalid_fence"); }
+    return new LeaseResult { Ok: true, Acquired: true, Fence: fence.Value, Error: "" };
+}
+fn ParseMutation(reply: Reply) -> MutationResult {
+    if (!reply.Ok) { return MutationFailure(reply.Error); }
+    if (Json.Type(reply.Value) != "int") { return MutationFailure("invalid_mutation_reply"); }
+    var value = Json.AsI64(reply.Value);
+    if (value != 0 && value != 1) { return MutationFailure("invalid_mutation_reply"); }
+    return MutationSuccess(value == 1);
+}
+// Compare owner token and refresh expiry atomically; stale owners cannot renew.
+pub fn RenewLease(client: RedisClient, key: string, ownerToken: string, ttlMs: int64) -> MutationResult {
+    if (!ValidKey(key) || !ValidToken(ownerToken) || !ValidTtl(ttlMs)) { return MutationFailure("invalid_lease_arguments"); }
+    var script = r#"if redis.call('GET',KEYS[1]) == ARGV[1] then return redis.call('PEXPIRE',KEYS[1],ARGV[2]) end
+return 0"#;
+    return ParseMutation(client.TryCommand(["EVAL",script,"1",key,ownerToken,ToString(ttlMs)]));
+}
+// Compare owner token and delete atomically; never deletes a replacement owner.
+pub fn ReleaseLease(client: RedisClient, key: string, ownerToken: string) -> MutationResult {
+    if (!ValidKey(key) || !ValidToken(ownerToken)) { return MutationFailure("invalid_lease_arguments"); }
+    var script = r#"if redis.call('GET',KEYS[1]) == ARGV[1] then return redis.call('DEL',KEYS[1]) end
+return 0"#;
+    return ParseMutation(client.TryCommand(["EVAL",script,"1",key,ownerToken]));
+}
+// Best-effort bounded deduplication marker. This does not atomically execute
+// external work and is not an exactly-once delivery guarantee.
+pub fn ClaimOnce(client: RedisClient, key: string, ttlMs: int64) -> MutationResult {
+    if (!ValidKey(key) || !ValidTtl(ttlMs)) { return MutationFailure("invalid_claim_arguments"); }
+    var reply = client.TryCommand(["SET",key,"1","NX","PX",ToString(ttlMs)]);
+    if (!reply.Ok) { return MutationFailure(reply.Error); }
+    if (Json.Type(reply.Value) == "null") { return MutationSuccess(false); }
+    if (Json.Type(reply.Value) == "string" && Json.AsString(reply.Value) == "OK") { return MutationSuccess(true); }
+    return MutationFailure("invalid_claim_reply");
+}

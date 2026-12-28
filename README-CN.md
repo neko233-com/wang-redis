@@ -20,3 +20,19 @@ TryCommand 区分正常结果、服务端顶层错误和协议错误；正常 Re
 native 无 unsupported。覆盖真实 localhost TCP 模拟服务端、UTF-8
 分段、非 UTF-8 拒绝、错误恢复、协议限制等。未进行真实 Redis、
 WBC 或跨平台验证。
+
+## 游戏后端分布式协调
+
+AcquireLease 使用 Redis Lua 原子竞争、独立持久 fencing 计数及带 TTL
+归属令牌；忙时返回正常未取得状态。RenewLease / ReleaseLease
+比较令牌后原子更新，过期旧拥有者无法更新新拥有者的租约。
+应用层每次使用新鲜不可预测的唯一令牌；下游存储必须主动校验 fencing
+序号，计数器不得过期或被淘汰。单 Redis 主节点并非共识系统，故障切换、
+备份回退可能导致状态回滚；网络错误后结果可能不确定，禁止盲目重试。
+ClaimOnce 使用 SET NX PX 短期去重，不能保证跨业务操作 exactly-once。
+
+新增本机 VM/native 单元各 10/10，真实隔离 localhost Redis 8.0.2
+集成各 3/3；双连接争抢、旧令牌拒绝、续期、超过 2^53 的精确 fencing、
+原子去重均通过。只启动并清理自己独享的临时 Redis 及夹具。
+VM 测试 host 不导入 shell env，测试将 Lease.test.wang 中 Port/Prefix
+代入已验证端口和唯一前缀后运行，详细见英文 README。

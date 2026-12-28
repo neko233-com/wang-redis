@@ -108,3 +108,19 @@ fn socket_command_rejects_binary_without_loss() {
     AssertEq(client.TryCommand(["PING"]).Error, "connection_closed");
     Net.Close(peer); Net.Close(listener);
 }
+
+@Test
+fn LeaseInputRejectedWithoutSocket() {
+    var listener = Net.TcpListen("127.0.0.1:0");
+    var socket = Net.TcpConnect(Net.LocalAddr(listener));
+    var peer = Net.TcpAccept(listener);
+    var client = redis.AdoptSocket(socket,128,1500);
+    Assert(!redis.AcquireLease(client,"same","same","owner-test-token-001",1000).Ok);
+    Assert(!redis.AcquireLease(client,"lease","fence","short",1000).Ok);
+    Assert(!redis.RenewLease(client,"lease","owner-test-token-001",0).Ok);
+    Assert(!redis.ReleaseLease(client,"","owner-test-token-001").Ok);
+    Assert(!redis.ClaimOnce(client,"key",86400001).Ok);
+    client.Close();
+    AssertEq(Net.TcpRecv(peer,128),"");
+    Net.Close(peer); Net.Close(listener);
+}

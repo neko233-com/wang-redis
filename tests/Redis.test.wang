@@ -21,3 +21,90 @@ fn resp_decoder_handles_arrays() {
     AssertEq(Json.AsString(Json.Get(reply, "[0]")), "foo");
     AssertEq(Json.AsI64(Json.Get(reply, "[1]")), 7);
 }
+
+@Test
+fn checked_decoder_rejects_bad_frames() {
+    Assert(!redis.RespDecodeChecked("$3\r\nabcxx", 1024).Ok);
+    Assert(!redis.RespDecodeChecked("$-2\r\n", 1024).Ok);
+    Assert(!redis.RespDecodeChecked("*-2\r\n", 1024).Ok);
+    Assert(!redis.RespDecodeChecked(":9223372036854775808\r\n", 1024).Ok);
+    Assert(!redis.RespDecodeChecked("+OK\r\n+EXTRA\r\n", 1024).Ok);
+    AssertEq(Json.Type(redis.RespDecodeChecked("*-1\r\n", 1024).Value), "null");
+    AssertEq(Json.AsI64(redis.RespDecodeChecked(":-9223372036854775808\r\n", 1024).Value), -9223372036854775807 - 1);
+    AssertEq(Json.AsString(redis.RespDecodeChecked("$3\r\n中\r\n", 1024).Value), "中");
+}
+
+@Test
+fn checked_decoder_enforces_limits() {
+    Assert(!redis.RespDecodeChecked("$1000000\r\n", 128).Ok);
+    Assert(!redis.RespDecodeChecked("*4097\r\n", 128).Ok);
+    var text = "";
+    var i: int32 = 0;
+    while (i < 40) { text += "*1\r\n"; i += 1; }
+    Assert(!redis.RespDecodeChecked(text + "+HI\r\n", 4096).Ok);
+}
+
+@Test
+fn socket_command_server_error_is_recoverable() {
+    var listener = Net.TcpListen("127.0.0.1:0");
+    var socket = Net.TcpConnect(Net.LocalAddr(listener));
+    var peer = Net.TcpAccept(listener);
+    Net.SetTimeout(peer, 1500);
+    var client = redis.AdoptSocket(socket, 4096, 1500);
+    Net.TcpSend(peer, "-ERR bad operation\r\n+PONG\r\n");
+    var error = client.TryCommand(["PING"]);
+    Assert(!error.Ok); Assert(error.ServerError);
+    AssertEq(error.Error, "ERR bad operation");
+    AssertEq(client.Ping(), "PONG");
+    var expected = redis.RespEncode(["PING"]) + redis.RespEncode(["PING"]);
+    var request = "";
+    while (request.Len() < expected.Len()) {
+        var part = Net.TcpRecv(peer, 1024);
+        Assert(part != "");
+        request += part;
+    }
+    AssertEq(request, expected);
+    client.Close(); client.Close(); Net.Close(peer); Net.Close(listener);
+}
+
+@Test
+fn socket_command_bulk_utf8_and_oversize() {
+    var listener = Net.TcpListen("127.0.0.1:0");
+    var socket = Net.TcpConnect(Net.LocalAddr(listener));
+    var peer = Net.TcpAccept(listener);
+    Net.SetTimeout(peer, 1500);
+    var client = redis.AdoptSocket(socket, 128, 1500);
+    Net.TcpSend(peer, "$3\r\n");
+    Net.TcpSendHex(peer, "e4");
+    Net.TcpSendHex(peer, "b8");
+    Net.TcpSendHex(peer, "ad0d0a");
+    var reply = client.TryCommand(["GET", "key"]);
+    Assert(reply.Ok); AssertEq(Json.AsString(reply.Value), "中");
+    Net.TcpSend(peer, "$999999999\r\n");
+    var big = client.TryCommand(["GET", "key"]);
+    Assert(!big.Ok); Assert(!big.ServerError);
+    AssertEq(client.TryCommand(["PING"]).Error, "connection_closed");
+    client.Close(); Net.Close(peer); Net.Close(listener);
+}
+
+@Test
+fn null_empty_and_nested_arrays() {
+    var array = redis.RespDecodeChecked("*3\r\n$-1\r\n$0\r\n\r\n*1\r\n:7\r\n", 1024);
+    Assert(array.Ok);
+    AssertEq(Json.Type(Json.Get(array.Value,"[0]")), "null");
+    AssertEq(Json.AsString(Json.Get(array.Value,"[1]")), "");
+    AssertEq(Json.AsI64(Json.Get(array.Value,"[2][0]")), 7);
+}
+
+@Test
+fn socket_command_rejects_binary_without_loss() {
+    var listener = Net.TcpListen("127.0.0.1:0");
+    var socket = Net.TcpConnect(Net.LocalAddr(listener));
+    var peer = Net.TcpAccept(listener);
+    var client = redis.AdoptSocket(socket, 128, 1500);
+    Net.TcpSendHex(peer, "24310d0aff0d0a");
+    var reply = client.TryCommand(["GET", "key"]);
+    Assert(!reply.Ok); AssertEq(reply.Error, "binary_value_unsupported");
+    AssertEq(client.TryCommand(["PING"]).Error, "connection_closed");
+    Net.Close(peer); Net.Close(listener);
+}

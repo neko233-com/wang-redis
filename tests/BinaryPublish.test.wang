@@ -1,0 +1,47 @@
+import "../src/lib.wang" as redis;
+fn Exact(socket:int64,count:int32) -> string {
+    const data=Bytes.New(count); var used:int32=0;
+    while (used<count) { const n=Net.TryTcpRecvInto(socket,data,used,count-used); if (n<=0) { break; } used+=n; }
+    return Crypto.HexEncode(data.Slice(0,used));
+}
+fn Peer(address:Channel<string>,done:Channel<int>,mode:int32) {
+    const listener=Net.TcpListen("127.0.0.1:0"); Net.TcpSetNonblocking(listener,true); address.Send(Net.LocalAddr(listener));
+    const deadline=Time.NowUs()+2000000; var socket=Net.TcpAccept(listener);
+    while (socket==-1 && Time.NowUs()<deadline) { Time.SleepMs(1); socket=Net.TcpAccept(listener); }
+    if (socket<=0) { Net.Close(listener); done.Send(0); return; }
+    Net.TcpSetNonblocking(socket,false); Net.SetTimeout(socket,2000);
+    const expected=Crypto.HexEncode("*3\r\n$7\r\nPUBLISH\r\n$6\r\nevents\r\n$3\r\n")+"00ff78"+"0d0a";
+    if (Exact(socket,expected.Len()/2)!=expected) { Net.Close(socket); Net.Close(listener); done.Send(0); return; }
+    if (mode==0 || mode==7) { Net.TcpSend(socket,":2\r\n"); }
+    else if (mode==1) { Net.TcpSend(socket,"-NOPERM synthetic private detail\r\n"); }
+    else if (mode==2) { Net.TcpSend(socket,"+OK\r\n"); }
+    else if (mode==3) { Net.TcpSend(socket,":-1\r\n"); }
+    else if (mode==4) { Net.TcpSend(socket,":9223372036854775808\r\n"); }
+    else if (mode==5) { Net.TcpSend(socket,":"); Time.SleepMs(250); }
+    else if (mode==8) { Net.TcpSend(socket,":01\r\n"); }
+    if (mode==0 || mode==1 || mode==7) {
+        const ping=Crypto.HexEncode("*1\r\n$4\r\nPING\r\n");
+        if (Exact(socket,ping.Len()/2)!=ping) { Net.Close(socket); Net.Close(listener); done.Send(0); return; }
+        Net.TcpSend(socket,"+PONG\r\n");
+    }
+    Net.Close(socket); Net.Close(listener); done.Send(1);
+}
+@Test
+fn BoundedBinaryPublishExactWireReplyAndNoAutomaticReplay() {
+    for mode in [0,1,2,3,4,5,6,7,8] {
+        const addr:Channel<string> = Channel.Create(1); const done:Channel<int> = Channel.Create(1);
+        wang func Peer(addr,done,mode);
+        const socket=Net.TryTcpOpen(addr.Receive(),1000); Assert(socket>0);
+        const client=redis.AdoptSocket(socket,4096,1000);
+        const payload=Crypto.HexDecodeBytes("00ff78");
+        if (mode==7) {
+            const invalid=client.PublishBytesBounded("",payload,1000); Assert(!invalid.Ok && !invalid.UnknownOutcome);
+            const large=client.PublishBytesBounded("events",Bytes.New(1048577),1000); Assert(!large.Ok && !large.UnknownOutcome); AssertEq(large.Error,"request_limit");
+        }
+        const result=client.PublishBytesBounded("events",payload,100);
+        if (mode==0 || mode==7) { Assert(result.Ok && !result.UnknownOutcome && result.Subscribers==2); AssertEq(client.Ping(),"PONG"); }
+        else if (mode==1) { Assert(!result.Ok && result.ServerError && !result.UnknownOutcome); AssertEq(result.Error,"server_error"); AssertEq(client.Ping(),"PONG"); }
+        else { Assert(!result.Ok && result.UnknownOutcome && !result.ServerError); Assert(!client.PublishBytesBounded("events",payload,100).Ok); }
+        client.Close(); AssertEq(done.Receive(),1);
+    }
+}

@@ -213,3 +213,29 @@ Compiler SHA-256 `92faf8a68973c2c1338402b30b0ddc1ccd9add0aa677f4eb79cd293243945b
 `integration/RunSubscription.sh` owns and removes its process, ACL and scratch;
 no existing service modified. No remote/TLS, Linux/WBC, Redis Cluster,
 durability or production acceptance claim.
+
+### Bounded binary publisher
+
+`RedisClient.PublishBytesBounded(channel,payload,timeoutMs)` sends PUBLISH as
+an exact RESP2 array on a separate idle ordinary single-owner connection.
+No conversion of binary payload to text; header/payload/CRLF share one monotonic
+deadline (1–60000 ms), UTF-8 channel 1–1024 bytes, total request ≤1 MiB and
+configured reply cap. Only one canonical nonnegative integer response is
+accepted as `BinaryPublishResult.Subscribers`. This counts matching subscriber
+connections at the broker, not delivery, durability or acknowledgment from
+game processes. A valid server error returns fixed `server_error` with
+`ServerError=true`, no raw detail; the synchronized connection remains usable.
+Local rejection sends nothing. After attempted dispatch, malformed/oversized/
+timed-out/lost response or write failure closes and marks `UnknownOutcome=true`;
+never replay automatically. Do not use in MULTI, subscription or altered reply
+mode. Pair with the dedicated subscriber above.
+
+Actual disposable local Redis8.0.2 ACL Mac VM/native verified public binary
+PUBLISH to public dedicated Receive (NUL/non-UTF8, empty payload), subscriber
+counts 1 and 0, ACL denial known+redacted then subsequent accepted dispatch;
+previous subscription lifecycle including token cancellation still passed.
+One focused strict VM/native test covers nine local TCP peer modes, exact
+raw wire, integer canonical/overflow/wrong kind, fixed server error, partial
+deadline/closed peer, and zero writes on invalid/overcap prevalidation.
+Compiler SHA-256 `a07d69617215e8ba6902e0a78f96b1e49d2690b4ef3b164448dd558963137a06`.
+No existing Redis touched, no TLS/cluster/durable delivery/cross-platform claim.

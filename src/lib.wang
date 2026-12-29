@@ -192,6 +192,34 @@ pub class RedisClient {
         return Json.AsI64(self.Command(["PUBLISH", channel, message]));
     }
 
+
+    // Binary-safe PUBLISH, exactly one ordinary synchronized connection.
+    // Send raw payload without text conversion, then require one canonical
+    // integer count. Count is receiver fanout, not delivery acknowledgment.
+    pub fn PublishBytesBounded(channel:string,payload:bytes,timeoutMs:int32) -> BinaryPublishResult {
+        if (self.closed) { return BinaryPublishFailure("connection_closed",false,false); }
+        const length=channel.AsBytes().Len();
+        if (timeoutMs<1 || timeoutMs>60000 || length<1 || length>1024 || !utf8.valid(channel.AsBytes())) { return BinaryPublishFailure("invalid_publish_limits",false,false); }
+        const header="*3\r\n$7\r\nPUBLISH\r\n$"+ToString(length)+"\r\n"+channel+"\r\n$"+ToString(payload.Len())+"\r\n";
+        if (payload.Len()>1048576-header.AsBytes().Len()-2) { return BinaryPublishFailure("request_limit",false,false); }
+        const deadline=Time.NowUs()+(timeoutMs as int64)*1000;
+        Net.TcpSetNonblocking(self.handle,true);
+        if (!SendBounded(self.handle,header.AsBytes(),deadline) || !SendBounded(self.handle,payload,deadline) || !SendBounded(self.handle,"\r\n".AsBytes(),deadline)) {
+            const error=TransportError(deadline,"publish_send_failed"); self.Close(); return BinaryPublishFailure(error,true,false);
+        }
+        const reader=new Reader { Socket:self.handle, OnSocket:true, Source:Bytes.New(0), Position:0, Remaining:self.limit, Nodes:1, DeadlineUs:deadline, Poll:SocketPoll(self.handle), One:Bytes.New(1) };
+        const line=reader.ReadLine();
+        if (!line.Ok || line.Text.Len()<2) { const error=TransportError(deadline,"invalid_publish_reply"); self.Close(); return BinaryPublishFailure(error,true,false); }
+        if (line.Text.StartsWith("-")) {
+            Net.TcpSetNonblocking(self.handle,false); return BinaryPublishFailure("server_error",false,true);
+        }
+        const number=ReadNumber(line.Text.Substr(1,line.Text.Len()-1));
+        if (!number.Ok || number.Value<0 || line.Text!=":"+ToString(number.Value)) {
+            self.Close(); return BinaryPublishFailure("invalid_publish_reply",true,false);
+        }
+        Net.TcpSetNonblocking(self.handle,false);
+        return new BinaryPublishResult { Ok:true, UnknownOutcome:false, ServerError:false, Error:"", Subscribers:number.Value };
+    }
     pub fn Close() -> void {
         if (!self.closed) {
             Net.Close(self.handle);
@@ -343,6 +371,12 @@ fn PipelineAllowed(command: string) -> bool {
         c=="HGET" || c=="HSET" || c=="HDEL" || c=="HEXISTS" ||
         c=="LPUSH" || c=="RPUSH" || c=="LPOP" || c=="RPOP" || c=="LRANGE" || c=="LLEN" ||
         c=="EXPIRE" || c=="PEXPIRE" || c=="TTL" || c=="PTTL" || c=="PUBLISH";
+}
+pub class BinaryPublishResult {
+    Ok:bool; UnknownOutcome:bool; ServerError:bool; Error:string; Subscribers:int64;
+}
+fn BinaryPublishFailure(error:string,unknown:bool,serverError:bool) -> BinaryPublishResult {
+    return new BinaryPublishResult { Ok:false, UnknownOutcome:unknown, ServerError:serverError, Error:error, Subscribers:0 };
 }
 pub class PipelineResult {
     Ok: bool;

@@ -71,3 +71,19 @@ Redis Pub/Sub 非持久化，重新连接后业务自行同步权威状态。
 超限关闭和显式重连无重放。10 个本地 TCP 场景定向 VM/native 通过，
 严格 ownership；相邻实际 AuthTransaction VM/native 通过。
 只清理自己启动的 Redis 进程、ACL 和临时目录，未改变用户服务。
+
+### 有界二进制发布
+
+`RedisClient.PublishBytesBounded(channel,payload,timeoutMs)` 在独立普通
+连接发送精确 RESP2 PUBLISH，保留任意二进制 bytes，头/数据/尾共享
+1–60000 ms 截止时间，频道 1–1024 UTF-8 字节，整请求 ≤1 MiB，回复受
+配置上限限制。只接受规范非负整数，`Subscribers` 是 broker 匹配
+连接数，不代表交付确认或持久化。已知服务端错误固定标识，不透出原始
+细节，连接保持同步；本地校验不发送；派发后畸形/超限/超时/丢失
+或写失败关闭且结果不确定，禁止自动重放。不要混用 MULTI 或订阅连接。
+
+真实独立 Redis8.0.2 ACL Mac VM/native 验证公共 API 二进制发布至
+单频道订阅（NUL/非 UTF-8/空 payload）、接收者数量 1/0、ACL 拒绝
+已知且不回显细节并随后正常发送；原订阅生命周期及取消仍通过。
+新增 9 场景定向 VM/native、严格 ownership 验证，未触碰用户服务；
+无 TLS/cluster/持久交付或跨平台结论。

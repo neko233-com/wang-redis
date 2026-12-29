@@ -609,9 +609,10 @@ class Reader {
         }
         if (action=="subscribe" || action=="unsubscribe") {
             const count=self.SubscriptionLine(token);
-            if (!count.Ok || (count.Text!=":0" && count.Text!=":1")) { return SubscriptionFrameFailure(false); }
-            var value:int32=0; if (count.Text==":1") { value=1; }
-            return new SubscriptionFrame { Ok:true, Idle:false, Kind:action, Channel:channel, Payload:Bytes.New(0), Count:value };
+            if (!count.Ok || !count.Text.StartsWith(":")) { return SubscriptionFrameFailure(false); }
+            const number=ReadNumber(count.Text.Substr(1,count.Text.Len()-1));
+            if (!number.Ok || number.Value<0 || number.Value>64 || count.Text!=":"+ToString(number.Value)) { return SubscriptionFrameFailure(false); }
+            return new SubscriptionFrame { Ok:true, Idle:false, Kind:action, Channel:channel, Payload:Bytes.New(0), Count:number.Value as int32 };
         }
         return SubscriptionFrameFailure(false);
     }
@@ -636,16 +637,32 @@ fn SubscriptionFrameFailure(idle:bool) -> SubscriptionFrame {
 fn SubscriptionReader(socket:int64,limit:int32,deadline:int64) -> Reader {
     return new Reader { Socket:socket, OnSocket:true, Source:Bytes.New(0), Position:0, Remaining:limit, Nodes:4, DeadlineUs:deadline, Poll:SocketPoll(socket), One:Bytes.New(1) };
 }
+fn SubscriptionIndex(channels:List<string>,channel:string) -> int32 {
+    for i in 0..channels.Len() { if (channels.Get(i)==channel) { return i; } }
+    return -1;
+}
+fn SubscriptionCommand(command:string,channels:List<string>) -> string {
+    var wire="*"+ToString(channels.Len()+1)+"\r\n$"+ToString(command.Len())+"\r\n"+command+"\r\n";
+    for i in 0..channels.Len() {
+        const channel=channels.Get(i);
+        wire+="$"+ToString(channel.AsBytes().Len())+"\r\n"+channel+"\r\n";
+    }
+    return wire;
+}
 pub class RedisSubscriber {
     Socket:int64; Limit:int32; Channel:string; State:string; Error:string; ControlDeadlineUs:int64;
+    Channels:List<string>; Pending:List<string>; NextAck:int32;
+    pub fn ActiveCount() -> int32 { if (self.State=="closed") { return 0; } return self.Channels.Len(); }
+    pub fn IsSubscribed(channel:string) -> bool { return self.State!="closed" && SubscriptionIndex(self.Channels,channel)>=0; }
     pub fn Close() {
         if (self.State!="closed") { Net.Close(self.Socket); self.State="closed"; }
+        self.Channels.Clear(); self.Pending.Clear(); self.Channel=""; self.NextAck=0;
     }
     fn FailEvent(reason:string) -> SubscriptionEvent {
         self.Error=reason; self.Close(); return SubscriptionFailure(reason);
     }
-    // Deliver one complete message, including messages queued before the
-    // unsubscribe ACK. No unbounded queue or silent dropping in the client.
+    // Deliver one complete message in wire order, including messages queued
+    // before its unsubscribe ACK. Never drop a message for an active channel.
     pub fn Receive(timeoutMs:int32) -> SubscriptionEvent { return self.ReceiveWithCancellation(timeoutMs,Cancel.Token()); }
     pub fn ReceiveWithCancellation(timeoutMs:int32,token:CancellationToken) -> SubscriptionEvent {
         if (self.State!="subscribed" && self.State!="unsubscribing") { return SubscriptionFailure("connection_closed"); }
@@ -660,44 +677,81 @@ pub class RedisSubscriber {
             if (frame.Idle && (self.State!="unsubscribing" || Time.NowUs()<self.ControlDeadlineUs)) { return SubscriptionControl("idle",self.Channel); }
             return self.FailEvent(TransportError(deadline,"invalid_or_closed_subscription_frame"));
         }
-        if (frame.Channel!=self.Channel) { return self.FailEvent("subscription_identity_mismatch"); }
+        const active=SubscriptionIndex(self.Channels,frame.Channel);
+        if (active<0) { return self.FailEvent("subscription_identity_mismatch"); }
         if (frame.Kind=="message") {
             const valid=utf8.valid(frame.Payload);
-            return new SubscriptionEvent { Ok:true, Kind:"message", Error:"", Channel:self.Channel, Payload:frame.Payload, Utf8:valid };
+            return new SubscriptionEvent { Ok:true, Kind:"message", Error:"", Channel:frame.Channel, Payload:frame.Payload, Utf8:valid };
         }
-        if (frame.Kind=="unsubscribe" && frame.Count==0 && self.State=="unsubscribing") {
-            self.Close(); return SubscriptionControl("unsubscribed",self.Channel);
+        if (frame.Kind=="unsubscribe" && self.State=="unsubscribing") {
+            if (self.NextAck>=self.Pending.Len() || self.Pending.Get(self.NextAck)!=frame.Channel || frame.Count!=self.Channels.Len()-1) { return self.FailEvent("unexpected_subscription_ack"); }
+            self.Channels.RemoveAt(active); self.NextAck+=1;
+            self.Channel=""; if (self.Channels.Len()==1) { self.Channel=self.Channels.Get(0); }
+            if (self.NextAck==self.Pending.Len()) {
+                self.Pending.Clear(); self.NextAck=0;
+                if (self.Channels.Len()==0) { self.Close(); return SubscriptionControl("unsubscribed",frame.Channel); }
+                self.State="subscribed";
+            }
+            return SubscriptionControl("unsubscribed_channel",frame.Channel);
         }
         return self.FailEvent("unexpected_subscription_ack");
     }
-    // Deadline spans write and all subsequent messages until the exact ACK.
+    // All currently active channels, preserving single-channel API semantics.
     pub fn BeginUnsubscribe(timeoutMs:int32) -> SubscriptionEvent {
+        var all:List<string> = List.New();
+        for i in 0..self.Channels.Len() { all.Push(self.Channels.Get(i)); }
+        return self.BeginUnsubscribeChannels(all,timeoutMs);
+    }
+    // Subset unsubscribe is an ordered control transaction. Pending channels
+    // remain active through their exact individual ACK; others stay live.
+    pub fn BeginUnsubscribeChannels(channels:List<string>,timeoutMs:int32) -> SubscriptionEvent {
         if (self.State!="subscribed") { return SubscriptionFailure("invalid_subscription_state"); }
         if (timeoutMs<1 || timeoutMs>60000) { return SubscriptionFailure("invalid_timeout"); }
+        if (channels.Len()<1 || channels.Len()>self.Channels.Len()) { return SubscriptionFailure("invalid_unsubscribe_channels"); }
+        var pending:List<string> = List.New();
+        for i in 0..channels.Len() {
+            const channel=channels.Get(i);
+            if (SubscriptionIndex(self.Channels,channel)<0 || SubscriptionIndex(pending,channel)>=0) { return SubscriptionFailure("invalid_unsubscribe_channels"); }
+            pending.Push(channel);
+        }
         self.ControlDeadlineUs=Time.NowUs()+(timeoutMs as int64)*1000;
-        if (!SendBounded(self.Socket,RespEncode(["UNSUBSCRIBE",self.Channel]).AsBytes(),self.ControlDeadlineUs)) {
+        if (!SendBounded(self.Socket,SubscriptionCommand("UNSUBSCRIBE",pending).AsBytes(),self.ControlDeadlineUs)) {
             return self.FailEvent(TransportError(self.ControlDeadlineUs,"unsubscribe_send_failed"));
         }
-        self.State="unsubscribing";
+        self.Pending=pending; self.NextAck=0; self.State="unsubscribing";
         return SubscriptionControl("unsubscribing",self.Channel);
     }
 }
 fn SubscriberFailure(code:string) -> RedisSubscriber {
-    return new RedisSubscriber { Socket:-1, Limit:0, Channel:"", State:"closed", Error:code, ControlDeadlineUs:0 };
+    return new RedisSubscriber { Socket:-1, Limit:0, Channel:"", State:"closed", Error:code, ControlDeadlineUs:0, Channels:List.New(), Pending:List.New(), NextAck:0 };
 }
 pub fn ConnectLocalSubscribed(address:string,username:string,password:string,channel:string,timeoutMs:int32,frameLimit:int32) -> RedisSubscriber {
-    if (channel.AsBytes().Len()<1 || channel.AsBytes().Len()>1024 || frameLimit<64 || frameLimit>16777216) { return SubscriberFailure("invalid_subscription_limits"); }
+    var channels:List<string> = List.New(); channels.Push(channel);
+    return ConnectLocalSubscribedMany(address,username,password,channels,timeoutMs,frameLimit);
+}
+pub fn ConnectLocalSubscribedMany(address:string,username:string,password:string,channels:List<string>,timeoutMs:int32,frameLimit:int32) -> RedisSubscriber {
+    if (channels.Len()<1 || channels.Len()>64 || frameLimit<64 || frameLimit>16777216) { return SubscriberFailure("invalid_subscription_limits"); }
+    var active:List<string> = List.New();
+    for i in 0..channels.Len() {
+        const channel=channels.Get(i); const bytes=channel.AsBytes();
+        if (bytes.Len()<1 || bytes.Len()>1024 || !utf8.valid(bytes) || SubscriptionIndex(active,channel)>=0) { return SubscriberFailure("invalid_subscription_channels"); }
+        active.Push(channel);
+    }
     const opened=OpenLocalAuthenticatedSocket(address,username,password,timeoutMs,frameLimit);
     if (!opened.Ok) { return SubscriberFailure(opened.Error); }
-    if (!SendBounded(opened.Socket,RespEncode(["SUBSCRIBE",channel]).AsBytes(),opened.DeadlineUs)) {
+    if (!SendBounded(opened.Socket,SubscriptionCommand("SUBSCRIBE",active).AsBytes(),opened.DeadlineUs)) {
         Net.Close(opened.Socket); return SubscriberFailure(TransportError(opened.DeadlineUs,"subscribe_send_failed"));
     }
-    const reader=SubscriptionReader(opened.Socket,frameLimit,opened.DeadlineUs);
-    const ack=reader.ReadSubscriptionFrame(Cancel.Token());
-    if (!ack.Ok || ack.Kind!="subscribe" || ack.Channel!=channel || ack.Count!=1) {
-        Net.Close(opened.Socket); return SubscriberFailure(TransportError(opened.DeadlineUs,"invalid_subscription_ack"));
+    const token=Cancel.Token();
+    for i in 0..active.Len() {
+        const reader=SubscriptionReader(opened.Socket,frameLimit,opened.DeadlineUs);
+        const ack=reader.ReadSubscriptionFrame(token);
+        if (!ack.Ok || ack.Kind!="subscribe" || ack.Channel!=active.Get(i) || ack.Count!=i+1) {
+            Net.Close(opened.Socket); return SubscriberFailure(TransportError(opened.DeadlineUs,"invalid_subscription_ack"));
+        }
     }
-    return new RedisSubscriber { Socket:opened.Socket, Limit:frameLimit, Channel:channel, State:"subscribed", Error:"", ControlDeadlineUs:0 };
+    var single=""; if (active.Len()==1) { single=active.Get(0); }
+    return new RedisSubscriber { Socket:opened.Socket, Limit:frameLimit, Channel:single, State:"subscribed", Error:"", ControlDeadlineUs:0, Channels:active, Pending:List.New(), NextAck:0 };
 }
 
 class Number {

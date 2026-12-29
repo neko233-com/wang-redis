@@ -34,7 +34,7 @@ fn main() {
 ## Limits
 
 Plain TCP only; use a trusted local development server. Legacy AUTH is plaintext; do not send credentials over untrusted networks. The bounded authenticated connection API enforces literal 127.0.0.1:port and never echoes credentials. Invalid UTF-8 binary replies explicitly fail rather than
-being silently replaced; general binary command values, RESP3, Cluster, Sentinel, pattern/multi-channel Pub/Sub, general Lua programming and pooling remain outside this implementation. A dedicated single-channel binary subscriber is described below. Nested errors in ordinary arrays fail rather than becoming ambiguous strings; top-level EXEC command errors are typed separately. `Command` retains trap-style error semantics; Net
+being silently replaced; general binary command values, RESP3, Cluster, Sentinel, pattern Pub/Sub and general Lua programming and pooling remain outside this implementation. Dedicated bounded binary single- and multi-channel subscribers are described below. Nested errors in ordinary arrays fail rather than becoming ambiguous strings; top-level EXEC command errors are typed separately. `Command` retains trap-style error semantics; Net
 transport errors may also trap, not all failures are recoverable.
 The socket timeout is not a total operation or connect deadline.
 
@@ -183,8 +183,7 @@ OS scheduling guarantee. Close is idempotent.
 after which the socket closes. Messages queued before this ACK remain ordered
 and must be delivered, not discarded. The control deadline includes send and
 all reads through ACK, and shorter Receive deadlines may return idle without
-extending it. Repeated unsubscribe is rejected. No arbitrary command, pattern,
-multi-channel, background reader or unbounded application queue is exposed.
+extending it. Repeated unsubscribe is rejected. No arbitrary command, pattern, background reader or unbounded application queue is exposed. The original single-channel API remains supported; see bounded multi-channel below.
 The server/OS may disconnect a slow reader; Redis Pub/Sub is non-durable:
 no replay, resume, delivery confirmation, at-least-once or exactly-once.
 Reconnect explicitly and resynchronize authoritative game state yourself.
@@ -239,3 +238,43 @@ raw wire, integer canonical/overflow/wrong kind, fixed server error, partial
 deadline/closed peer, and zero writes on invalid/overcap prevalidation.
 Compiler SHA-256 `a07d69617215e8ba6902e0a78f96b1e49d2690b4ef3b164448dd558963137a06`.
 No existing Redis touched, no TLS/cluster/durable delivery/cross-platform claim.
+
+### Bounded exact multi-channel subscription
+
+`ConnectLocalSubscribedMany(address,username,password,channels,timeoutMs,frameLimit)`
+owns a snapshot of 1–64 unique UTF-8 channels (1–1024 bytes each). One exact
+SUBSCRIBE command, with ACK channel order and growing count 1..N validated
+under the same connect/AUTH/admission deadline. A malformed or unexpected
+message before complete admission fails closed rather than silently queuing
+or dropping it. `ConnectLocalSubscribed` remains the one-channel wrapper.
+`ActiveCount()` and `IsSubscribed(channel)` inspect the confirmed active set;
+the compatibility `Channel` field is the single remaining channel or empty
+for multi-channel/closed. Read only state, do not mutate owned fields.
+
+`BeginUnsubscribeChannels(channels,timeoutMs)` validates an exact unique
+subset of active channels, sends once in caller order and confirms each ACK
+with exact decreasing remaining count. During this pending control, messages
+for still-active channels (including a pending channel before its ACK) are
+delivered in wire order. Each intermediate or partial ACK emits
+`unsubscribed_channel` and its channel; after the final subset ACK, State is
+`subscribed` if channels remain. For complete unsubscribe the final ACK
+emits `unsubscribed` and closes. `BeginUnsubscribe` targets the entire
+remaining set. No second concurrent control, re-subscribe on the same owner,
+pattern channels or ordinary commands. A late message for a removed channel,
+wrong ACK identity/count/ordering, malformed frame, deadline or cancellation
+closes every remaining subscription. No replay/background queue or durability.
+
+Actual PID-verified disposable local Redis8.0.2 ACL Mac VM/native AOT:
+three-channel exact ordered publish/receive (binary), caller list snapshot,
+partial unsubscribe b/a with ordered queued messages and control ACKs, c
+still active, removed publish count zero, and actual 64-channel admission/
+binary message/final 64 exact unsubscribe ACKs. Existing single-channel
+binary PUBLISH/Receive, cap, cancellation, reconnect and ACL denial also
+passed in the same tiny fixture. One new focused VM/native test covers eight
+TCP peer modes (wrong admission ACK/count, message during admission, unknown
+channel, wrong partial ACK count/order, late removed message, cancellation
+after partial ACK); adjacent single-channel test passes both. Strict package
+and consumer, compiler SHA-256
+`0f590264dd981e5ed89134564013dd07202814c3530a22d99e8da4943820d84b`.
+Owned process/ACL/scratch removed; no existing service changed, remote/TLS,
+cluster/failover, durable delivery or Linux/WBC production claim.

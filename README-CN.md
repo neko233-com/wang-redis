@@ -12,8 +12,8 @@ TryCommand 区分正常结果、服务端顶层错误和协议错误；正常 Re
 拒绝尾部数据和错误 CRLF。
 
 仅明文 TCP，AUTH 是明文命令，不具备 TLS 或凭据保护；不应对不可信网络
-发送凭据。通用二进制命令值、RESP3、Cluster、Sentinel、多频道/模式订阅、
-连接池等待完成；独立单频道二进制订阅见下方；事务、流水线见后续契约，普通数组嵌套错误项明确拒绝。底层 I/O 某些错误
+发送凭据。通用二进制命令值、RESP3、Cluster、Sentinel、模式订阅、
+连接池等待完成；独立有界二进制订阅见下方；事务、流水线见后续契约，普通数组嵌套错误项明确拒绝。底层 I/O 某些错误
 仍可能 trap，超时不是绝对操作/连接截止时间。
 
 2026-12-28，Apple Silicon Wang 1.0.9 VM/native 定向测试各 9/9 通过，
@@ -64,7 +64,7 @@ idle。部分帧超时、错误频道、畸形/超限/EOF 或非预期 ACK 关�
 等确切 count=0 ACK 才关闭；截止时间包含发送到 ACK，不能延长。
 无内部无限队列、重放或自动重连；慢读者可能被服务端断开。
 Redis Pub/Sub 非持久化，重新连接后业务自行同步权威状态。
-仅单频道，不支持模式、多频道、远程/TLS 或生产跨平台保证。
+该阶段仅单频道，下方扩展至多频道；不支持模式、远程/TLS 或生产跨平台保证。
 
 真实独立本地 Redis 8.0.2 ACL（16 MiB，无持久化）Mac VM/native 均验证
 错误认证、idle 保持连接、UTF-8/二进制/空消息、ACK 前消息顺序、取消、
@@ -87,3 +87,24 @@ Redis Pub/Sub 非持久化，重新连接后业务自行同步权威状态。
 已知且不回显细节并随后正常发送；原订阅生命周期及取消仍通过。
 新增 9 场景定向 VM/native、严格 ownership 验证，未触碰用户服务；
 无 TLS/cluster/持久交付或跨平台结论。
+
+### 有界多频道精确订阅
+
+`ConnectLocalSubscribedMany` 同一独立 socket 拥有 1–64 唯一 UTF-8
+频道，每个 1–1024 字节，复制调用者列表；同一认证/订阅截止时间校验
+ACK 顺序与递增计数。入场未完整 ACK 时异常/消息明确关闭而非丢弃。
+单频道 `ConnectLocalSubscribed` 保留。通过 `ActiveCount`、
+`IsSubscribed` 查询确认集合；兼容 Channel 字段仅剩一个频道时有值。
+
+`BeginUnsubscribeChannels` 单次有界退订唯一有效子集，校验 ACK 顺序
+和精确递减计数；尚未确认退订的频道及其他活跃频道仍按 wire 顺序交付。
+每个中间或部分 ACK 为 `unsubscribed_channel`，部分完成 State 返回
+subscribed；全部退订最后 `unsubscribed` 关闭。重复控制、非法子集不发；
+迟到已撤销频道消息、错误 ACK、畸形/超时/取消关闭。不自动重放、无
+内部无限队列、模式订阅或持久交付承诺。
+
+真实独立 Redis8.0.2 ACL Mac VM/native AOT 验证 3 频道二进制发布/接收、
+有序部分退订/排队消息/ACK、保留频道继续收、撤销频道 count=0、64
+频道全量精确订阅/退订。相邻单频道及二进制发布/取消/ACL 拒绝同 fixture
+通过。新增 8 TCP 场景 VM/native 定向通过，旧单频道1测试也通过，
+严格 ownership；仅清理自有 Redis、ACL 和 scratch。

@@ -28,6 +28,33 @@ fn main() {
     AssertEq(publisher.Client.Publish(channel,"fresh"),1); AssertEq(fresh.Receive(1000).Payload.AsString(),"fresh");
     const token=Cancel.WithTimeout(30);
     const stopped=fresh.ReceiveWithCancellation(1000,token); Assert(!stopped.Ok && stopped.Error=="cancelled" && fresh.State=="closed");
-    fresh.Close(); fresh.Close(); publisher.Client.Close();
+    fresh.Close(); fresh.Close();
+    // One connection owns an exact set and partial unsubscribe, retaining
+    // messages queued before each ACK and unaffected channels.
+    var requested:List<string> = List.New(); requested.Push("fixture:a"); requested.Push("fixture:b"); requested.Push("fixture:c");
+    const multi=redis.ConnectLocalSubscribedMany(endpoint,user,pass,requested,1000,1024); AssertEq(multi.ActiveCount(),3);
+    requested.Clear(); AssertEq(multi.ActiveCount(),3); Assert(multi.IsSubscribed("fixture:a") && multi.IsSubscribed("fixture:b") && multi.IsSubscribed("fixture:c"));
+    Assert(!multi.BeginUnsubscribeChannels(["fixture:no"],1000).Ok);
+    AssertEq(publisher.Client.PublishBytesBounded("fixture:b",Crypto.HexDecodeBytes("00ff78"),1000).Subscribers,1);
+    AssertEq(publisher.Client.PublishBytesBounded("fixture:a","queued a".AsBytes(),1000).Subscribers,1);
+    Assert(multi.BeginUnsubscribeChannels(["fixture:b","fixture:a"],1000).Ok);
+    const b=multi.Receive(1000); Assert(b.Ok && b.Kind=="message" && b.Channel=="fixture:b"); AssertEq(Crypto.HexEncode(b.Payload),"00ff78");
+    const a=multi.Receive(1000); Assert(a.Ok && a.Kind=="message" && a.Channel=="fixture:a"); AssertEq(a.Payload.AsString(),"queued a");
+    const ackB=multi.Receive(1000); Assert(ackB.Ok && ackB.Kind=="unsubscribed_channel" && ackB.Channel=="fixture:b"); AssertEq(multi.ActiveCount(),2);
+    const ackA=multi.Receive(1000); Assert(ackA.Ok && ackA.Kind=="unsubscribed_channel" && ackA.Channel=="fixture:a"); AssertEq(multi.State,"subscribed"); AssertEq(multi.ActiveCount(),1); Assert(multi.IsSubscribed("fixture:c"));
+    AssertEq(publisher.Client.PublishBytesBounded("fixture:b","gone".AsBytes(),1000).Subscribers,0);
+    AssertEq(publisher.Client.PublishBytesBounded("fixture:c","still here".AsBytes(),1000).Subscribers,1);
+    const c=multi.Receive(1000); AssertEq(c.Channel,"fixture:c"); AssertEq(c.Payload.AsString(),"still here");
+    Assert(multi.BeginUnsubscribe(1000).Ok); const final=multi.Receive(1000); Assert(final.Ok && final.Kind=="unsubscribed"); AssertEq(multi.ActiveCount(),0);
+    var sixtyFour:List<string> = List.New(); for i in 0..64 { sixtyFour.Push("fixture:channel"+ToString(i)); }
+    const max=redis.ConnectLocalSubscribedMany(endpoint,user,pass,sixtyFour,2000,128); AssertEq(max.ActiveCount(),64);
+    AssertEq(publisher.Client.PublishBytesBounded("fixture:channel63",Crypto.HexDecodeBytes("0001ff"),1000).Subscribers,1);
+    const message=max.Receive(1000); Assert(message.Ok && message.Channel=="fixture:channel63" && !message.Utf8); AssertEq(Crypto.HexEncode(message.Payload),"0001ff");
+    Assert(max.BeginUnsubscribe(2000).Ok);
+    for i in 0..64 {
+        const event=max.Receive(1000); Assert(event.Ok && event.Channel=="fixture:channel"+ToString(i)); AssertEq(max.ActiveCount(),63-i);
+        if (i==63) { AssertEq(event.Kind,"unsubscribed"); } else { AssertEq(event.Kind,"unsubscribed_channel"); }
+    }
+    AssertEq(max.State,"closed"); publisher.Client.Close();
     Io.Println("Redis actual ACL subscription binary, ordered ACK, cap and explicit reconnect passed");
 }

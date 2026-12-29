@@ -163,6 +163,26 @@ pub class RedisClient {
         Net.TcpSetNonblocking(self.handle,false); return result;
     }
 
+    // Atomic fixed window quota on a trusted single Redis primary, not a
+    // local clock or token bucket. No implicit replay or user-supplied script.
+    pub fn ConsumeFixedWindowQuota(namespace:string,subject:string,limit:int32,windowMs:int64,cost:int32,timeoutMs:int32) -> QuotaResult {
+        if (self.closed) { return QuotaFailure("connection_closed",false); }
+        if (!ScopedIdentifier(namespace,96)||!ScopedIdentifier(subject,128)||limit<1||limit>1000000||windowMs<1||windowMs>86400000||cost<1||cost>limit||timeoutMs<1||timeoutMs>60000) { return QuotaFailure("invalid_quota",false); }
+        // Length prefix prevents ambiguous namespace/subject concatenation.
+        const key=namespace+":quota:"+Crypto.Sha256(ToString(namespace.AsBytes().Len())+":"+namespace+subject);
+        const wire=RespEncode(["EVAL",QuotaScript(),"1",key,ToString(limit),ToString(windowMs),ToString(cost)]).AsBytes();
+        if (wire.Len()>8192) { return QuotaFailure("request_limit",false); }
+        const deadline=Time.NowUs()+(timeoutMs as int64)*1000;
+        Net.TcpSetNonblocking(self.handle,true);
+        if (!SendBounded(self.handle,wire,deadline)) { const code=TransportError(deadline,"redis_error"); self.Close(); return QuotaFailure(code,true); }
+        const reader=new Reader { Socket:self.handle, OnSocket:true, Source:Bytes.New(0), Position:0, Remaining:Math.Imin(self.limit,1024) as int32, Nodes:8, DeadlineUs:deadline, Poll:SocketPoll(self.handle), One:Bytes.New(1) };
+        const reply=reader.ParseReply(0);
+        if (!reply.Ok) { const code=TransportError(deadline,"redis_error"); self.Close(); return QuotaFailure(code,true); }
+        const result=ParseQuotaReply(reply.Value,limit,windowMs,cost);
+        if (result.UnknownOutcome) { self.Close(); return result; }
+        Net.TcpSetNonblocking(self.handle,false); return result;
+    }
+
     pub fn Command(args: [string]) -> json {
         var reply = self.TryCommand(args);
         if (!reply.Ok) { Panic("redis: " + reply.Error); }
@@ -645,6 +665,66 @@ if operation=='rotate' then
   return {'rotated','',number(next_ttl)}
 end
 return {'corrupt'}
+"#;
+}
+
+
+pub class QuotaResult { Ok:bool; Allowed:bool; UnknownOutcome:bool; Code:string; Remaining:int32; ResetAfterMs:int64; RetryAfterMs:int64; }
+fn QuotaFailure(code:string,unknown:bool) -> QuotaResult {
+    return new QuotaResult { Ok:false, Allowed:false, UnknownOutcome:unknown, Code:code, Remaining:0, ResetAfterMs:0, RetryAfterMs:0 };
+}
+fn ParseQuotaReply(value:json,limit:int32,windowMs:int64,cost:int32) -> QuotaResult {
+    if (Json.Type(value)!="array"||Json.Len(value)<1||Json.Type(Json.Get(value,"[0]"))!="string") { return QuotaFailure("invalid_reply",true); }
+    const code=Json.AsString(Json.Get(value,"[0]"));
+    if (code=="configuration_mismatch"&&Json.Len(value)==1) { return QuotaFailure(code,false); }
+    if (code=="corrupt"&&Json.Len(value)==1) { return QuotaFailure(code,true); }
+    if ((code!="allowed"&&code!="denied")||Json.Len(value)!=3||Json.Type(Json.Get(value,"[1]"))!="string"||Json.Type(Json.Get(value,"[2]"))!="string") { return QuotaFailure("invalid_reply",true); }
+    const remainingText=Json.AsString(Json.Get(value,"[1]")); const resetText=Json.AsString(Json.Get(value,"[2]"));
+    const remaining=ReadNumber(remainingText); const reset=ReadNumber(resetText);
+    if (!remaining.Ok||remaining.Value<0||remaining.Value>limit||remainingText!=ToString(remaining.Value)||!reset.Ok||reset.Value<1||reset.Value>windowMs||resetText!=ToString(reset.Value)) { return QuotaFailure("invalid_reply",true); }
+    if ((code=="allowed"&&remaining.Value>limit-cost)||(code=="denied"&&remaining.Value>=cost)) { return QuotaFailure("invalid_reply",true); }
+    var retry:int64=0; if (code=="denied") { retry=reset.Value; }
+    return new QuotaResult { Ok:true, Allowed:code=="allowed", UnknownOutcome:false, Code:code, Remaining:remaining.Value as int32, ResetAfterMs:reset.Value, RetryAfterMs:retry };
+}
+fn QuotaScript() -> string {
+    return r#"
+local key=KEYS[1]
+local limit,window,cost=tonumber(ARGV[1]),tonumber(ARGV[2]),tonumber(ARGV[3])
+local function number(n) return string.format('%.0f',n) end
+local function integer(text,minimum,maximum)
+  if not text then return nil end
+  local n=tonumber(text)
+  if not n or n<minimum or n>maximum or n~=math.floor(n) or number(n)~=text then return nil end
+  return n
+end
+local parts=redis.call('TIME')
+local now=tonumber(parts[1])*1000+math.floor(tonumber(parts[2])/1000)
+if now<0 or now>4503599540970495 then return {'corrupt'} end
+local start=now-(now%window)
+local finish=start+window
+local retry=finish-now
+local stored_limit=redis.call('HGET',key,'limit')
+local used=0
+if stored_limit then
+  local stored_window=redis.call('HGET',key,'window')
+  if not integer(stored_limit,1,1000000) or not integer(stored_window,1,86400000) then return {'corrupt'} end
+  if stored_limit~=ARGV[1] or stored_window~=ARGV[2] then return {'configuration_mismatch'} end
+  local previous=integer(redis.call('HGET',key,'start'),0,4503599540970495)
+  local previous_used=integer(redis.call('HGET',key,'used'),1,limit)
+  local expiry=redis.call('PEXPIRETIME',key)
+  if not previous or not previous_used or previous%window~=0 or previous>start then return {'corrupt'} end
+  if previous~=start then return {'corrupt'} end
+  -- An externally extended/shortened expiry is not a valid queue state;
+  -- absolute expiry must match the fixed window, using server time.
+  if expiry~=finish then return {'corrupt'} end
+  used=previous_used
+elseif redis.call('EXISTS',key)~=0 then return {'corrupt'} end
+local remaining=limit-used
+if cost>remaining then return {'denied',number(remaining),number(retry)} end
+used=used+cost
+redis.call('HSET',key,'limit',ARGV[1],'window',ARGV[2],'start',number(start),'used',number(used))
+if redis.call('PEXPIREAT',key,finish)~=1 then return {'corrupt'} end
+return {'allowed',number(limit-used),number(retry)}
 "#;
 }
 

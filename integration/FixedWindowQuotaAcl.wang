@@ -1,0 +1,38 @@
+import "../src/Lib.wang" as Redis;
+fn Worker(endpoint:string,password:string,ns:string,output:Channel<string>) {
+    const auth=Redis.ConnectLocalAuthenticated(endpoint,"fixture",password,1000,32768);
+    if (!auth.Ok) { output.Send("auth_failed"); return; }
+    const client=auth.Client; const result=client.ConsumeFixedWindowQuota(ns,"concurrent",10,86400000,3,1000);
+    output.Send(result.Code+":"+ToString(result.Remaining)); client.Close();
+}
+fn main() {
+    const args=Os.Args(); AssertEq(args.Len(),3);
+    const endpoint=args[0]; const password=args[1]; const ns=args[2];
+    const wrong=Redis.ConnectLocalAuthenticated(endpoint,"fixture",password+"wrong",1000,32768); Assert(!wrong.Ok);
+    const opened=Redis.ConnectLocalAuthenticated(endpoint,"fixture",password,1000,32768); Assert(opened.Ok); const client=opened.Client;
+    var initial=client.ConsumeFixedWindowQuota(ns,"concurrent",10,86400000,1,1000); Assert(initial.Ok&&initial.Allowed);
+    if (initial.ResetAfterMs<=5000) { Time.SleepMs((initial.ResetAfterMs as int32)+60); initial=client.ConsumeFixedWindowQuota(ns,"concurrent",10,86400000,1,1000); }
+    Assert(initial.Ok&&initial.Allowed); AssertEq(initial.Remaining,9); Assert(initial.ResetAfterMs>5000);
+    const results:Channel<string> = Channel.Create(4);
+    wang func Worker(endpoint,password,ns,results); wang func Worker(endpoint,password,ns,results); wang func Worker(endpoint,password,ns,results); wang func Worker(endpoint,password,ns,results);
+    var r6=0; var r3=0; var r0=0; var denied=0;
+    for i in 0..4 { const item=results.Receive(); if (item=="allowed:6") { r6+=1; } else if (item=="allowed:3") { r3+=1; } else if (item=="allowed:0") { r0+=1; } else if (item=="denied:0") { denied+=1; } }
+    AssertEq(r6,1); AssertEq(r3,1); AssertEq(r0,1); AssertEq(denied,1);
+    const exhausted=client.ConsumeFixedWindowQuota(ns,"concurrent",10,86400000,1,1000); Assert(exhausted.Ok&&!exhausted.Allowed); AssertEq(exhausted.Remaining,0); AssertEq(exhausted.RetryAfterMs,exhausted.ResetAfterMs); Assert(exhausted.ResetAfterMs<=initial.ResetAfterMs);
+    const mismatch=client.ConsumeFixedWindowQuota(ns,"concurrent",11,86400000,1,1000); Assert(!mismatch.Ok&&!mismatch.UnknownOutcome); AssertEq(mismatch.Code,"configuration_mismatch");
+    const key=ns+":quota:"+Crypto.Sha256(ToString(ns.AsBytes().Len())+":"+ns+"concurrent"); AssertEq(client.Hget(key,"used"),"10");
+    AssertEq(client.ConsumeFixedWindowQuota(ns+":a","b:c",1,86400000,1,1000).Remaining,0);
+    Assert(client.ConsumeFixedWindowQuota(ns+":a:b","c",1,86400000,1,1000).Allowed);
+    const short=client.ConsumeFixedWindowQuota(ns,"short",1,250,1,1000); Assert(short.Allowed); Time.SleepMs((short.ResetAfterMs as int32)+60);
+    const renewed=client.ConsumeFixedWindowQuota(ns,"short",1,250,1,1000); Assert(renewed.Allowed); AssertEq(renewed.Remaining,0);
+    // Deliberately deny expiry after HSET: script errors do not roll back.
+    // Persistent corrupted quota must never admit traffic or silently reset.
+    const restricted=Redis.ConnectLocalAuthenticated(endpoint,"restricted",password,1000,32768); Assert(restricted.Ok);
+    const partial=restricted.Client.ConsumeFixedWindowQuota(ns,"partial",3,86400000,1,1000); Assert(!partial.Ok&&!partial.Allowed&&partial.UnknownOutcome); AssertEq(partial.Code,"redis_error");
+    AssertEq(restricted.Client.ConsumeFixedWindowQuota(ns,"partial",3,86400000,1,1000).Code,"connection_closed");
+    const corrupt=client.ConsumeFixedWindowQuota(ns,"partial",3,86400000,1,1000); Assert(!corrupt.Ok&&!corrupt.Allowed&&corrupt.UnknownOutcome); AssertEq(corrupt.Code,"corrupt");
+    AssertEq(client.ConsumeFixedWindowQuota(ns,"partial",3,86400000,1,1000).Code,"connection_closed"); client.Close(); restricted.Client.Close();
+    const fresh=Redis.ConnectLocalAuthenticated(endpoint,"fixture",password,1000,32768); Assert(fresh.Ok);
+    const outside=fresh.Client.ConsumeFixedWindowQuota("outside","subject",3,1000,1,1000); Assert(!outside.Ok&&!outside.Allowed&&outside.UnknownOutcome); AssertEq(outside.Code,"redis_error"); fresh.Client.Close();
+    Io.Println("Redis exact fixed window quota concurrent costs, TTL rollover, policy and fail-closed corruption passed");
+}

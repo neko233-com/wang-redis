@@ -1,0 +1,36 @@
+import "../src/Lib.wang" as Redis;
+
+@Test
+fn QuotaPrevalidationNoDispatch() {
+    const listener=Net.TcpListen("127.0.0.1:0"); const socket=Net.TcpConnect(Net.LocalAddr(listener)); const peer=Net.TcpAccept(listener); Net.SetTimeout(peer,1000);
+    const client=Redis.AdoptSocket(socket,1024,1000);
+    Assert(!client.ConsumeFixedWindowQuota("bad space","a",10,1000,1,100).UnknownOutcome);
+    Assert(!client.ConsumeFixedWindowQuota("fixture","",10,1000,1,100).Ok);
+    Assert(!client.ConsumeFixedWindowQuota("fixture","a",0,1000,1,100).Ok);
+    Assert(!client.ConsumeFixedWindowQuota("fixture","a",10,86400001,1,100).Ok);
+    Assert(!client.ConsumeFixedWindowQuota("fixture","a",10,1000,11,100).Ok);
+    Assert(!client.ConsumeFixedWindowQuota("fixture","a",10,1000,1,0).Ok);
+    client.Close(); AssertEq(Net.TcpRecv(peer,1024),""); Net.Close(peer); Net.Close(listener);
+}
+
+@Test
+fn QuotaReplyExactAndNoReplay() {
+    for mode in 0..8 {
+        const listener=Net.TcpListen("127.0.0.1:0"); const socket=Net.TcpConnect(Net.LocalAddr(listener)); const peer=Net.TcpAccept(listener); Net.SetTimeout(peer,1000);
+        const client=Redis.AdoptSocket(socket,1024,1000);
+        if (mode==0) { Net.TcpSend(peer,"*3\r\n$7\r\nallowed\r\n$1\r\n7\r\n$3\r\n900\r\n"); }
+        if (mode==1) { Net.TcpSend(peer,"*3\r\n$6\r\ndenied\r\n$1\r\n2\r\n$3\r\n900\r\n"); }
+        if (mode==2) { Net.TcpSend(peer,"*1\r\n$22\r\nconfiguration_mismatch\r\n"); }
+        if (mode==3) { Net.TcpSend(peer,"*3\r\n$7\r\nallowed\r\n$1\r\n8\r\n$3\r\n900\r\n"); }
+        if (mode==4) { Net.TcpSend(peer,"*3\r\n$6\r\ndenied\r\n$1\r\n3\r\n$3\r\n900\r\n"); }
+        if (mode==5) { Net.TcpSend(peer,"*3\r\n$7\r\nallowed\r\n$2\r\n07\r\n$3\r\n900\r\n"); }
+        if (mode==6) { Net.TcpSend(peer,"-ERR synthetic-private-marker\r\n"); }
+        const result=client.ConsumeFixedWindowQuota("fixture","subject",10,1000,3,40);
+        if (mode==0) { Assert(result.Ok&&result.Allowed); AssertEq(result.Remaining,7); AssertEq(result.ResetAfterMs,900); AssertEq(result.RetryAfterMs,0); }
+        else if (mode==1) { Assert(result.Ok&&!result.Allowed); AssertEq(result.Remaining,2); AssertEq(result.RetryAfterMs,900); }
+        else if (mode==2) { Assert(!result.Ok&&!result.Allowed&&!result.UnknownOutcome); AssertEq(result.Code,"configuration_mismatch"); }
+        else { Assert(!result.Ok&&!result.Allowed&&result.UnknownOutcome); if (mode==6) { AssertEq(result.Code,"redis_error"); } if (mode==7) { AssertEq(result.Code,"timeout"); } const closed=client.ConsumeFixedWindowQuota("fixture","subject",10,1000,3,40); AssertEq(closed.Code,"connection_closed"); Assert(!closed.UnknownOutcome); }
+        client.Close(); var wire=""; while (true) { const part=Net.TcpRecv(peer,4096); if (part=="") { break; } wire+=part; }
+        Assert(!wire.Contains("subject")); Assert(wire.Contains("fixture:quota:"+Crypto.Sha256("7:fixturesubject"))); AssertEq(wire.Split("\r\n$4\r\nEVAL\r\n").Len(),2); Net.Close(peer); Net.Close(listener);
+    }
+}

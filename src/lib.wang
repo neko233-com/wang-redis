@@ -23,8 +23,8 @@ pub class RedisClient {
         }
         var data = RespEncode(args).AsBytes();
         if (!SendWire(self.handle, data)) { self.Close(); return Fail("send_failed"); }
-        var reader = new Reader { Socket: self.handle, OnSocket: true, Source: Bytes.New(0), Position: 0, Remaining: self.limit, Nodes: 4096, DeadlineUs: 0, Poll: Bytes.New(0) };
-        var result = ParseReply(reader, 0);
+        var reader = new Reader { Socket: self.handle, OnSocket: true, Source: Bytes.New(0), Position: 0, Remaining: self.limit, Nodes: 4096, DeadlineUs: 0, Poll: new PollState { Data:Bytes.New(0) }, One:Bytes.New(1) };
+        var result = reader.ParseReply(0);
         if (!result.Ok && !result.ServerError) { self.Close(); }
         return result;
     }
@@ -33,38 +33,37 @@ pub class RedisClient {
     // preserve top-level server errors in order, never replay unknown outcomes.
     pub fn TryPipeline(commands: List<[string]>, timeoutMs: int32) -> PipelineResult {
         var replies: List<Reply> = List.New();
-        if (self.closed) { return PipelineFailure("connection_closed", false, replies); }
-        if (timeoutMs < 1 || timeoutMs > 60000) { return PipelineFailure("invalid_timeout", false, replies); }
-        if (commands.Len() < 1 || commands.Len() > 64) { return PipelineFailure("invalid_command_count", false, replies); }
+        if (self.closed) { return new PipelineResult { Ok: false, UnknownOutcome: false, Error: "connection_closed", Replies: replies }; }
+        if (timeoutMs < 1 || timeoutMs > 60000) { return new PipelineResult { Ok: false, UnknownOutcome: false, Error: "invalid_timeout", Replies: replies }; }
+        if (commands.Len() < 1 || commands.Len() > 64) { return new PipelineResult { Ok: false, UnknownOutcome: false, Error: "invalid_command_count", Replies: replies }; }
         var size: int64 = 0;
         for i in 0..commands.Len() {
             var args = commands.Get(i);
-            if (args.Len() < 1 || args.Len() > 4096) { return PipelineFailure("invalid_argument_count", false, replies); }
-            if (!PipelineAllowed(args[0])) { return PipelineFailure("unsupported_pipeline_command", false, replies); }
+            if (args.Len() < 1 || args.Len() > 4096) { return new PipelineResult { Ok: false, UnknownOutcome: false, Error: "invalid_argument_count", Replies: replies }; }
+            if (!PipelineAllowed(args[0])) { return new PipelineResult { Ok: false, UnknownOutcome: false, Error: "unsupported_pipeline_command", Replies: replies }; }
             size += 24;
             for j in 0..args.Len() {
                 size += args[j].AsBytes().Len()+24;
-                if (size > 1048576) { return PipelineFailure("request_limit", false, replies); }
+                if (size > 1048576) { return new PipelineResult { Ok: false, UnknownOutcome: false, Error: "request_limit", Replies: replies }; }
             }
         }
         var text = "";
         for i in 0..commands.Len() { text += RespEncode(commands.Get(i)); }
         var wire = text.AsBytes();
-        if (wire.Len() > 1048576) { return PipelineFailure("request_limit", false, replies); }
+        if (wire.Len() > 1048576) { return new PipelineResult { Ok: false, UnknownOutcome: false, Error: "request_limit", Replies: replies }; }
         // The deadline begins at transport dispatch, after full local validation.
         var deadline = Time.NowUs()+(timeoutMs as int64)*1000;
-        var poll = SocketPoll(self.handle);
         Net.TcpSetNonblocking(self.handle, true);
-        if (!SendBounded(self.handle, wire, poll, deadline)) {
-            self.Close(); return PipelineFailure(TransportError(deadline, "send_failed"), true, replies);
+        if (!SendBounded(self.handle, wire, deadline)) {
+            self.Close(); return new PipelineResult { Ok: false, UnknownOutcome: true, Error: TransportError(deadline, "send_failed"), Replies: replies };
         }
         // Cumulative byte and node budgets across all responses, not per reply.
-        var reader = new Reader { Socket: self.handle, OnSocket: true, Source: Bytes.New(0), Position: 0, Remaining: self.limit, Nodes: 4096, DeadlineUs: deadline, Poll: poll };
+        var reader = new Reader { Socket: self.handle, OnSocket: true, Source: Bytes.New(0), Position: 0, Remaining: self.limit, Nodes: 4096, DeadlineUs: deadline, Poll: SocketPoll(self.handle), One:Bytes.New(1) };
         for i in 0..commands.Len() {
-            var reply = ParseReply(reader, 0);
+            var reply = reader.ParseReply(0);
             if (!reply.Ok && !reply.ServerError) {
                 self.Close();
-                return PipelineFailure(TransportError(deadline, reply.Error), true, replies);
+                return new PipelineResult { Ok: false, UnknownOutcome: true, Error: TransportError(deadline, reply.Error), Replies: replies };
             }
             replies.Push(reply);
         }
@@ -216,41 +215,45 @@ fn SendWire(socket: int64, data: bytes) -> bool {
     }
     return true;
 }
-fn SocketPoll(socket: int64) -> bytes {
-    var poll = Bytes.New(16);
-    var id = socket;
-    for i in 0..8 { poll[i] = (id%256) as int32; id = id/256; }
-    return poll;
+class PollState {
+    Data: bytes;
+    fn Wait(interest:int32, deadline:int64) -> bool {
+        self.Data[8]=interest;
+        while (Time.NowUs()<deadline) {
+            var remaining=deadline-Time.NowUs();
+            if (remaining<=0) { return false; }
+            var wait=Math.Imin(1000,(remaining+999)/1000) as int32;
+            var ready=Net.TcpPoll(self.Data,0,1,wait);
+            if (ready<0) { return false; }
+            if (ready>0) {
+                var mask=self.Data[12];
+                if (mask>=4 && (mask%(interest*2))<interest) { return false; }
+                return Time.NowUs()<deadline;
+            }
+        }
+        return false;
+    }
+}
+fn SocketPoll(socket:int64) -> PollState {
+    var data=Bytes.New(16);
+    var id=socket;
+    for i in 0..8 { data[i]=(id%256) as int32; id=id/256; }
+    return new PollState { Data:data };
 }
 fn TransportError(deadline: int64, code: string) -> string {
     if (Time.NowUs() >= deadline) { return "timeout"; }
     return code;
 }
-fn WaitSocket(poll: bytes, interest: int32, deadline: int64) -> bool {
-    poll[8] = interest;
-    while (Time.NowUs() < deadline) {
-        var remaining = deadline-Time.NowUs();
-        if (remaining <= 0) { return false; }
-        var wait = Math.Imin(1000,(remaining+999)/1000) as int32;
-        var ready = Net.TcpPoll(poll,0,1,wait);
-        if (ready < 0) { return false; }
-        if (ready > 0) {
-            var mask = poll[12];
-            if (mask >= 4 && (mask%(interest*2)) < interest) { return false; }
-            return Time.NowUs() < deadline;
-        }
+fn SendBounded(socket:int64,data:bytes,deadline:int64) -> bool {
+    var poll=SocketPoll(socket);
+    var offset:int32=0;
+    while (offset<data.Len() && Time.NowUs()<deadline) {
+        var sent=Net.TryTcpSendWindow(socket,data,offset,data.Len()-offset);
+        if (sent==-1) { if (!poll.Wait(2,deadline)) { return false; } continue; }
+        if (sent<=0) { return false; }
+        offset+=sent as int32;
     }
-    return false;
-}
-fn SendBounded(socket: int64, data: bytes, poll: bytes, deadline: int64) -> bool {
-    var offset: int32 = 0;
-    while (offset < data.Len() && Time.NowUs() < deadline) {
-        var sent = Net.TryTcpSendWindow(socket,data,offset,data.Len()-offset);
-        if (sent == -1) { if (!WaitSocket(poll,2,deadline)) { return false; } continue; }
-        if (sent <= 0) { return false; }
-        offset += sent as int32;
-    }
-    return offset == data.Len();
+    return offset==data.Len();
 }
 fn PipelineAllowed(command: string) -> bool {
     var c = command.ToUpper();
@@ -266,9 +269,6 @@ pub class PipelineResult {
     Error: string;
     Replies: List<Reply>;
 }
-fn PipelineFailure(code: string, uncertain: bool, replies: List<Reply>) -> PipelineResult {
-    return new PipelineResult { Ok: false, UnknownOutcome: uncertain, Error: code, Replies: replies };
-}
 
 pub class Reply {
     Ok: bool;
@@ -279,8 +279,14 @@ pub class Reply {
 fn Fail(code: string) -> Reply {
     return new Reply { Ok: false, ServerError: false, Error: code, Value: Json.Null() };
 }
-fn Success(value: json) -> Reply {
-    return new Reply { Ok: true, ServerError: false, Error: "", Value: value };
+class ReadBytes {
+    Ok: bool;
+    Data: bytes;
+}
+fn FailedBytes() -> ReadBytes { return new ReadBytes { Ok:false, Data:Bytes.New(0) }; }
+class Line {
+    Ok: bool;
+    Text: string;
 }
 class Reader {
     Socket: int64;
@@ -290,51 +296,99 @@ class Reader {
     Remaining: int32;
     Nodes: int32;
     DeadlineUs: int64;
-    Poll: bytes;
-}
-fn ReadInto(reader: Reader, dst: bytes) -> bool {
-    if (dst.Len() > reader.Remaining) { return false; }
-    if (!reader.OnSocket) {
-        if (dst.Len() > reader.Source.Len()-reader.Position) { return false; }
-        var i: int32 = 0;
-        while (i < dst.Len()) { dst[i] = reader.Source[reader.Position+i]; i += 1; }
-        reader.Position += dst.Len();
-    } else {
-        var offset: int32 = 0;
-        while (offset < dst.Len()) {
-            if (reader.DeadlineUs > 0 && Time.NowUs() >= reader.DeadlineUs) { return false; }
-            var count = Net.TryTcpRecvInto(reader.Socket, dst, offset, dst.Len()-offset);
-            if (count == -1 && reader.DeadlineUs > 0) {
-                if (!WaitSocket(reader.Poll,1,reader.DeadlineUs)) { return false; }
-                continue;
+    Poll: PollState;
+    One: bytes;
+    fn ReadByte() -> int32 {
+        if (self.Remaining<=0) { return -1; }
+        if (!self.OnSocket) {
+            if (self.Position>=self.Source.Len()) { return -1; }
+            var value=self.Source[self.Position];
+            self.Position+=1; self.Remaining-=1;
+            return value;
+        }
+        while (self.DeadlineUs==0 || Time.NowUs()<self.DeadlineUs) {
+            var count=Net.TryTcpRecvInto(self.Socket,self.One,0,1);
+            if (count==-1 && self.DeadlineUs>0) { if (!self.Poll.Wait(1,self.DeadlineUs)) { return -1; } continue; }
+            if (count!=1) { return -1; }
+            self.Remaining-=1;
+            return self.One[0];
+        }
+        return -1;
+    }
+    fn ReadExact(length:int32) -> ReadBytes {
+        if (length<0 || length>self.Remaining) { return FailedBytes(); }
+        var data=Bytes.New(length);
+        if (!self.OnSocket) {
+            if (length>self.Source.Len()-self.Position) { return FailedBytes(); }
+            for i in 0..length { data[i]=self.Source[self.Position+i]; }
+            self.Position+=length;
+        } else {
+            var offset:int32=0;
+            while (offset<length) {
+                if (self.DeadlineUs>0 && Time.NowUs()>=self.DeadlineUs) { return FailedBytes(); }
+                var count=Net.TryTcpRecvInto(self.Socket,data,offset,length-offset);
+                if (count==-1 && self.DeadlineUs>0) { if (!self.Poll.Wait(1,self.DeadlineUs)) { return FailedBytes(); } continue; }
+                if (count<=0) { return FailedBytes(); }
+                offset+=count as int32;
             }
-            if (count <= 0) { return false; }
-            offset += count as int32;
         }
+        self.Remaining-=length;
+        return new ReadBytes { Ok:true, Data:data };
     }
-    reader.Remaining -= dst.Len();
-    return true;
-}
-class Line {
-    Ok: bool;
-    Text: string;
-}
-fn ReadLine(reader: Reader) -> Line {
-    var data = Bytes.New(8192);
-    var one = Bytes.New(1);
-    var pos: int32 = 0;
-    while (pos < data.Len()) {
-        if (!ReadInto(reader, one)) { break; }
-        if (one[0] == 13) {
-            if (!ReadInto(reader, one) || one[0] != 10) { break; }
-            var raw = data.Slice(0,pos);
-            if (utf8.first_error(raw) >= 0) { break; }
-            return new Line { Ok: true, Text: raw.AsString() };
+    fn ReadLine() -> Line {
+        var data=Bytes.New(8192);
+        var pos:int32=0;
+        while (pos<data.Len()) {
+            var value=self.ReadByte();
+            if (value<0) { break; }
+            if (value==13) {
+                if (self.ReadByte()!=10) { break; }
+                var raw=data.Slice(0,pos);
+                if (utf8.first_error(raw)>=0) { break; }
+                return new Line { Ok:true, Text:raw.AsString() };
+            }
+            if (value==10) { break; }
+            data[pos]=value; pos+=1;
         }
-        if (one[0] == 10) { break; }
-        data[pos] = one[0]; pos += 1;
+        return new Line { Ok:false, Text:"" };
     }
-    return new Line { Ok: false, Text: "" };
+    fn ParseReply(depth: int32) -> Reply {
+        if (depth > 32 || self.Nodes <= 0) { return Fail("reply_structure_limit"); }
+        self.Nodes -= 1;
+        var line = self.ReadLine();
+        if (!line.Ok || line.Text.Len() == 0) { return Fail("invalid_or_truncated_line"); }
+        var kind = line.Text.Substr(0,1);
+        var body = line.Text.Substr(1,line.Text.Len()-1);
+        if (kind == "+") { return new Reply { Ok: true, ServerError: false, Error: "", Value: Json.FromString(body) }; }
+        if (kind == "-") {
+            if (depth != 0) { return Fail("nested_error_unsupported"); }
+            return new Reply { Ok: false, ServerError: true, Error: body, Value: Json.Null() };
+        }
+        if (kind != ":" && kind != "$" && kind != "*") { return Fail("unknown_resp_type"); }
+        var number = ReadNumber(body);
+        if (!number.Ok) { return Fail("invalid_integer"); }
+        if (kind == ":") { return new Reply { Ok: true, ServerError: false, Error: "", Value: Json.FromI64(number.Value) }; }
+        if (number.Value == -1) { return new Reply { Ok: true, ServerError: false, Error: "", Value: Json.Null() }; }
+        if (number.Value < 0) { return Fail("invalid_negative_length"); }
+        if (kind == "$") {
+            if (number.Value > self.Remaining-2) { return Fail("reply_size_limit"); }
+            var bodyData=self.ReadExact(number.Value as int32);
+            if (!bodyData.Ok || self.ReadByte()!=13 || self.ReadByte()!=10) { return Fail("invalid_bulk_payload"); }
+            var data=bodyData.Data;
+            if (utf8.first_error(data) >= 0) { return Fail("binary_value_unsupported"); }
+            return new Reply { Ok: true, ServerError: false, Error: "", Value: Json.FromString(data.AsString()) };
+        }
+        if (number.Value > self.Nodes) { return Fail("reply_structure_limit"); }
+        var array = Json.Array();
+        var i: int64 = 0;
+        while (i < number.Value) {
+            var item = self.ParseReply(depth+1);
+            if (!item.Ok) { return item; }
+            Json.Push(array, item.Value);
+            i += 1;
+        }
+        return new Reply { Ok: true, ServerError: false, Error: "", Value: array };
+    }
 }
 class Number {
     Ok: bool;
@@ -362,50 +416,13 @@ fn ReadNumber(text: string) -> Number {
     if (!negative) { value = -value; }
     return new Number { Ok: true, Value: value };
 }
-fn ParseReply(reader: Reader, depth: int32) -> Reply {
-    if (depth > 32 || reader.Nodes <= 0) { return Fail("reply_structure_limit"); }
-    reader.Nodes -= 1;
-    var line = ReadLine(reader);
-    if (!line.Ok || line.Text.Len() == 0) { return Fail("invalid_or_truncated_line"); }
-    var kind = line.Text.Substr(0,1);
-    var body = line.Text.Substr(1,line.Text.Len()-1);
-    if (kind == "+") { return Success(Json.FromString(body)); }
-    if (kind == "-") {
-        if (depth != 0) { return Fail("nested_error_unsupported"); }
-        return new Reply { Ok: false, ServerError: true, Error: body, Value: Json.Null() };
-    }
-    if (kind != ":" && kind != "$" && kind != "*") { return Fail("unknown_resp_type"); }
-    var number = ReadNumber(body);
-    if (!number.Ok) { return Fail("invalid_integer"); }
-    if (kind == ":") { return Success(Json.FromI64(number.Value)); }
-    if (number.Value == -1) { return Success(Json.Null()); }
-    if (number.Value < 0) { return Fail("invalid_negative_length"); }
-    if (kind == "$") {
-        if (number.Value > reader.Remaining-2) { return Fail("reply_size_limit"); }
-        var data = Bytes.New(number.Value as int32);
-        var delimiter = Bytes.New(2);
-        if (!ReadInto(reader, data) || !ReadInto(reader, delimiter) || delimiter[0] != 13 || delimiter[1] != 10) { return Fail("invalid_bulk_payload"); }
-        if (utf8.first_error(data) >= 0) { return Fail("binary_value_unsupported"); }
-        return Success(Json.FromString(data.AsString()));
-    }
-    if (number.Value > reader.Nodes) { return Fail("reply_structure_limit"); }
-    var array = Json.Array();
-    var i: int64 = 0;
-    while (i < number.Value) {
-        var item = ParseReply(reader, depth+1);
-        if (!item.Ok) { return item; }
-        Json.Push(array, item.Value);
-        i += 1;
-    }
-    return Success(array);
-}
 // Same parser for offline and streaming input. Offline input must contain exactly one reply.
 pub fn RespDecodeChecked(text: string, limit: int32) -> Reply {
     if (limit <= 0 || limit > 16777216) { return Fail("invalid_limit"); }
     var data = text.AsBytes();
     if (data.Len() > limit) { return Fail("reply_size_limit"); }
-    var reader = new Reader { Socket: -1, OnSocket: false, Source: data, Position: 0, Remaining: limit, Nodes: 4096, DeadlineUs: 0, Poll: Bytes.New(0) };
-    var result = ParseReply(reader, 0);
+    var reader = new Reader { Socket: -1, OnSocket: false, Source: data, Position: 0, Remaining: limit, Nodes: 4096, DeadlineUs: 0, Poll: new PollState { Data:Bytes.New(0) }, One:Bytes.New(1) };
+    var result = reader.ParseReply(0);
     if ((result.Ok || result.ServerError) && reader.Position != data.Len()) { return Fail("trailing_bytes"); }
     return result;
 }

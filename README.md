@@ -149,3 +149,5 @@ disposable loopback-only Redis 8.0.2 process (16 MiB maxmemory, no persistence);
 process and owned build scratch removed. It verifies six actual responses
 including a server error, MGET null, INCR/INCRBY, and confirms a rejected batch
 performed no writes. No external/production Redis, Linux or TLS test.
+
+Ownership compatibility follow-up: RESP reader and readiness polling mutate their own receiver-owned storage; reply and pipeline result construction transfers local values rather than returning borrowed inputs. Current canonical `wang check .` reports single-owner OK, strict VM/native 14/14 each. No new transport or production claims.

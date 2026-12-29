@@ -8,7 +8,7 @@ description: "Use bounded RESP2 local auth, Redis pipelines, checked transaction
 Use the exact package API, not a guessed standard-library equivalent.
 
 - Package: `wang-redis`, manifest version `0.1.0`, entry `src/lib.wang`.
-- Source revision: `dd32a954c108517200d5ebce28920c1b65295688` (reviewed source, not a release tag).
+- Source revision: `576630df15364aa86f94143d0d2e4ee4221e226e` (reviewed source, not a release tag).
 - Catalog source evidence: `577a8a657def6bc3d5d4efb11ad8da601aca0b9b` (historical proof may differ from the source revision).
 - Declared dependency aliases: none. Preserve a checked lock and the configured shared cache.
 - Read `wang.toml`, `src/lib.wang`, and `README.md` before implementing a consumer; exact signatures and limitations live there. Relative imports are case-sensitive.
@@ -34,7 +34,7 @@ Use the exact package API, not a guessed standard-library equivalent.
 
 ## Boundaries
 
-- No automatic replay, TLS or cluster/failover guarantee. Pipeline transport uncertainty is not exactly-once delivery.
+- Root local transport remains plaintext; use the explicit optional verified tls child for its supported scope. No automatic replay or cluster/failover guarantee. Pipeline transport uncertainty is not exactly-once delivery.
 - Plaintext AUTH only explicit trusted localhost; no TLS/remote auth. MULTI/EXEC has no execution-error rollback or exactly-once guarantee; before EXEC failure sends no transactional writes, after attempt uncertainty must be reconciled.
 - Subscription is non-durable, no replay or automatic reconnect; slow reader, malformed/oversized/partial frame and token cancellation fail closed. 1–64 exact channels with partial unsubscribe, no pattern/RESP3/TLS or same-owner re-subscribe.
 - Session storage is not authentication/cookie/CSRF policy, no token entropy generation, remote TLS or cluster/failover guarantee. Never expose raw bearer or payload secrets.

@@ -71,6 +71,47 @@ pub class RedisClient {
         return new PipelineResult { Ok: true, UnknownOutcome: false, Error: "", Replies: replies };
     }
 
+    // Bounded one-owner transaction. Queue validation precedes EXEC; errors or
+    // timeouts before attempted EXEC close without dispatching mutations.
+    pub fn TryTransaction(commands: List<[string]>, timeoutMs:int32) -> TransactionResult {
+        if (self.closed) { return TransactionFailure("connection_closed",false); }
+        if (timeoutMs<1 || timeoutMs>60000) { return TransactionFailure("invalid_timeout",false); }
+        if (commands.Len()<1 || commands.Len()>64) { return TransactionFailure("invalid_command_count",false); }
+        var size:int64=64;
+        for i in 0..commands.Len() {
+            var args=commands.Get(i);
+            if (args.Len()<1 || args.Len()>4096) { return TransactionFailure("invalid_argument_count",false); }
+            if (!PipelineAllowed(args[0])) { return TransactionFailure("unsupported_transaction_command",false); }
+            size+=24;
+            for j in 0..args.Len() {
+                size+=args[j].AsBytes().Len()+24;
+                if (size>1048576) { return TransactionFailure("request_limit",false); }
+            }
+        }
+        var text="";
+        for i in 0..commands.Len() { text+=RespEncode(commands.Get(i)); }
+        const wire=text.AsBytes();
+        if (wire.Len()+32>1048576) { return TransactionFailure("request_limit",false); }
+        const deadline=Time.NowUs()+(timeoutMs as int64)*1000;
+        Net.TcpSetNonblocking(self.handle,true);
+        var reader=new Reader { Socket:self.handle, OnSocket:true, Source:Bytes.New(0), Position:0, Remaining:self.limit, Nodes:4096, DeadlineUs:deadline, Poll:SocketPoll(self.handle), One:Bytes.New(1) };
+        if (!SendBounded(self.handle,RespEncode(["MULTI"]).AsBytes(),deadline) || !reader.ExpectSimple("OK")) {
+            self.Close(); return TransactionFailure(TransportError(deadline,"multi_rejected"),false);
+        }
+        if (!SendBounded(self.handle,wire,deadline)) { self.Close(); return TransactionFailure(TransportError(deadline,"queue_send_failed"),false); }
+        for i in 0..commands.Len() {
+            if (!reader.ExpectSimple("QUEUED")) { self.Close(); return TransactionFailure(TransportError(deadline,"queue_rejected"),false); }
+        }
+        if (Time.NowUs()>=deadline) { self.Close(); return TransactionFailure("timeout",false); }
+        // Once EXEC is attempted, no retry/replay is safe even if the response
+        // is lost. Redis runtime command errors do not roll back other items.
+        if (!SendBounded(self.handle,RespEncode(["EXEC"]).AsBytes(),deadline)) { self.Close(); return TransactionFailure(TransportError(deadline,"exec_send_failed"),true); }
+        var result=reader.ParseExec(commands.Len());
+        if (result.UnknownOutcome) { self.Close(); return TransactionFailure(TransportError(deadline,result.Error),true); }
+        Net.TcpSetNonblocking(self.handle,false);
+        return result;
+    }
+
     pub fn Command(args: [string]) -> json {
         var reply = self.TryCommand(args);
         if (!reply.Ok) { Panic("redis: " + reply.Error); }
@@ -163,6 +204,37 @@ pub fn Connect(host: string, port: int32) -> RedisClient {
     const handle: int64 = Net.TcpConnect(host + ":" + ToString(port));
     Net.SetTimeout(handle, 5000);
     return new RedisClient { handle: handle, closed: false, limit: 16777216 };
+}
+
+pub class AuthConnection {
+    Ok:bool;
+    Error:string;
+    Client:RedisClient;
+}
+fn AuthFailure(code:string) -> AuthConnection {
+    return new AuthConnection { Ok:false, Error:code, Client:new RedisClient { handle:-1, closed:true, limit:0 } };
+}
+// Plaintext AUTH is deliberately restricted to an explicit numeric localhost
+// target; use secure transport for a remote Redis. Never echo credentials.
+pub fn ConnectLocalAuthenticated(address:string,username:string,password:string,timeoutMs:int32,limit:int32) -> AuthConnection {
+    if (timeoutMs<1 || timeoutMs>60000 || limit<1 || limit>16777216 || password.Len()<1 || password.AsBytes().Len()>4096 || username.AsBytes().Len()>256) { return AuthFailure("invalid_auth_limits"); }
+    if (!address.StartsWith("127.0.0.1:")) { return AuthFailure("local_endpoint_required"); }
+    const text=address.Substr(10,address.Len()-10);
+    const port=ReadNumber(text);
+    if (!port.Ok || port.Value<1 || port.Value>65535 || ToString(port.Value)!=text) { return AuthFailure("local_endpoint_required"); }
+    const deadline=Time.NowUs()+(timeoutMs as int64)*1000;
+    const socket=Net.TryTcpOpen(address,timeoutMs);
+    if (socket<=0) { return AuthFailure(TransportError(deadline,"connect_failed")); }
+    Net.TcpSetNonblocking(socket,true);
+    var auth=RespEncode(["AUTH",password]);
+    if (username!="") { auth=RespEncode(["AUTH",username,password]); }
+    var reader=new Reader { Socket:socket, OnSocket:true, Source:Bytes.New(0), Position:0, Remaining:limit, Nodes:4096, DeadlineUs:deadline, Poll:SocketPoll(socket), One:Bytes.New(1) };
+    if (!SendBounded(socket,auth.AsBytes(),deadline) || !reader.ExpectSimple("OK")) {
+        Net.Close(socket); return AuthFailure(TransportError(deadline,"authentication_failed"));
+    }
+    Net.TcpSetNonblocking(socket,false);
+    Net.SetTimeout(socket,timeoutMs);
+    return new AuthConnection { Ok:true, Error:"", Client:new RedisClient { handle:socket, closed:false, limit:limit } };
 }
 
 pub fn ConnectUrl(url: string) -> RedisClient {
@@ -270,6 +342,16 @@ pub class PipelineResult {
     Replies: List<Reply>;
 }
 
+pub class TransactionResult {
+    Ok:bool;
+    Committed:bool;
+    UnknownOutcome:bool;
+    Error:string;
+    Replies:List<Reply>;
+}
+fn TransactionFailure(error:string,unknown:bool) -> TransactionResult {
+    return new TransactionResult { Ok:false, Committed:false, UnknownOutcome:unknown, Error:error, Replies:List.New() };
+}
 pub class Reply {
     Ok: bool;
     ServerError: bool;
@@ -351,6 +433,33 @@ class Reader {
             data[pos]=value; pos+=1;
         }
         return new Line { Ok:false, Text:"" };
+    }
+    fn ExpectSimple(expected:string) -> bool {
+        if (self.Nodes<=0) { return false; }
+        self.Nodes-=1;
+        const line=self.ReadLine();
+        return line.Ok && line.Text=="+"+expected;
+    }
+    fn ParseExec(expected:int32) -> TransactionResult {
+        if (self.Nodes<=0) { return TransactionFailure("reply_structure_limit",true); }
+        self.Nodes-=1;
+        const line=self.ReadLine();
+        if (!line.Ok || !line.Text.StartsWith("*")) { return TransactionFailure("invalid_exec_reply",true); }
+        const length=ReadNumber(line.Text.Substr(1,line.Text.Len()-1));
+        if (!length.Ok) { return TransactionFailure("invalid_exec_reply",true); }
+        // RESP2 null array means watched-key conflict; a null bulk is not it.
+        if (length.Value==-1) { return TransactionFailure("exec_aborted",false); }
+        if (length.Value!=expected || length.Value>self.Nodes) { return TransactionFailure("invalid_exec_reply_count",true); }
+        var replies:List<Reply> = List.New();
+        for i in 0..expected {
+            // Each top-level EXEC item is an independent command reply. Allow
+            // exact server errors here, but continue to reject nested errors
+            // inside a command's own array (cannot represent those as JSON).
+            const reply=self.ParseReply(0);
+            if (!reply.Ok && !reply.ServerError) { return TransactionFailure(reply.Error,true); }
+            replies.Push(reply);
+        }
+        return new TransactionResult { Ok:true, Committed:true, UnknownOutcome:false, Error:"", Replies:replies };
     }
     fn ParseReply(depth: int32) -> Reply {
         if (depth > 32 || self.Nodes <= 0) { return Fail("reply_structure_limit"); }

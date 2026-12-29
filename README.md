@@ -7,7 +7,7 @@ and a shared bounded streaming/offline parser. One caller per connection.
 
 ## Supported
 
-- Connect / ConnectUrl; PING, SELECT, GET/SET/SET EX/DEL/EXISTS/INCR
+- Connect / ConnectUrl; bounded `ConnectLocalAuthenticated`; PING, SELECT, GET/SET/SET EX/DEL/EXISTS/INCR
 - HASH, LIST and PUBLISH command helpers; `Command` for ordinary string arguments
 - `TryCommand` returns structured success, top-level Redis errors and explicit
   protocol errors; valid server errors do not discard a synchronized connection
@@ -16,6 +16,7 @@ and a shared bounded streaming/offline parser. One caller per connection.
 - `AdoptSocket` transfers an open TCP connection to the client with custom
   receive cap and socket timeout. Default cap 16 MiB; line limit 8 KiB,
   nesting depth 32, 4096 total reply nodes.
+- Bounded synchronous `TryPipeline` and `TryTransaction` (MULTI/EXEC); see respective contracts.
 - Bounded length before allocation and full reads/writes. Protocol failures
   close the connection; repeated `Close` is harmless.
 
@@ -32,13 +33,9 @@ fn main() {
 
 ## Limits
 
-Plain TCP only; use a trusted local development server. AUTH is a plaintext
-command helper, no TLS or credential protection. Do not send credentials over
-untrusted networks. Invalid UTF-8 binary replies explicitly fail rather than
+Plain TCP only; use a trusted local development server. Legacy AUTH is plaintext; do not send credentials over untrusted networks. The bounded authenticated connection API enforces literal 127.0.0.1:port and never echoes credentials. Invalid UTF-8 binary replies explicitly fail rather than
 being silently replaced; binary value APIs, RESP3, Cluster, Sentinel, Pub/Sub
-receive loops, transactions, pipelining, Lua and pooling remain outside this
-implementation. Nested error items fail the reply rather than being converted
-to ambiguous strings. `Command` retains trap-style error semantics; Net
+receive loops, general Lua programming and pooling remain outside this implementation. Nested errors in ordinary arrays fail rather than becoming ambiguous strings; top-level EXEC command errors are typed separately. `Command` retains trap-style error semantics; Net
 transport errors may also trap, not all failures are recoverable.
 The socket timeout is not a total operation or connect deadline.
 
@@ -151,3 +148,14 @@ including a server error, MGET null, INCR/INCRBY, and confirms a rejected batch
 performed no writes. No external/production Redis, Linux or TLS test.
 
 Ownership compatibility follow-up: RESP reader and readiness polling mutate their own receiver-owned storage; reply and pipeline result construction transfers local values rather than returning borrowed inputs. Current canonical `wang check .` reports single-owner OK, strict VM/native 14/14 each. No new transport or production claims.
+
+## Bounded local AUTH and transactions
+
+`ConnectLocalAuthenticated("127.0.0.1:6379", username, password, timeoutMs, replyLimit)` is a recoverable explicit localhost-only connection and AUTH admission. Username empty requests RESP2 legacy password AUTH; a nonempty username uses ACL AUTH. Timeout 1–60000 ms spans dial and authentication; reply limit 1 byte–16 MiB, username ≤256 bytes and nonempty password ≤4096 bytes. Only canonical numeric 127.0.0.1:port is accepted, never arbitrary DNS/remote credentials. Failure returns a closed client and fixed diagnostic; no credentials are echoed or stored in the client. TLS/remote AUTH are not supported by this API. After success, legacy commands retain ordinary socket timeout semantics.
+
+`client.TryTransaction(commands, timeoutMs)` is the bounded one-owner MULTI/EXEC lane. Locally validates 1–64 ordinary pipeline-allowlisted commands, up to 4096 args per command and 1 MiB wire budget including controls, then sends MULTI and requires exact `+OK`, batches queued commands and requires exact `+QUEUED` for each, then attempts EXEC. One monotonic transport deadline after local validation, whole reply-byte and 4096-node budgets. Use only an idle ordinary synchronized connection; do not mix arbitrary subscription/reply-mode changes or a preexisting MULTI. A separate caller-owned WATCH may precede it; RESP2 null EXEC array is a known optimistic abort (no commit), and the connection remains synchronized. WATCH/read setup is not included in the transaction deadline.
+
+- `Ok=true, Committed=true` means an exact EXEC array arrived, not that every command succeeded. Inspect each ordered `Reply.Ok`/`ServerError`. Redis **does not roll back** other commands for an execution-time error. Runtime WRONGTYPE is one ordered error item; following commands may succeed. Nested errors inside a command's own array remain unsupported.
+- Prevalidation sends nothing; failure while MULTI/queueing closes before EXEC, so no transactional write was dispatched and `UnknownOutcome=false`. Failure after attempted EXEC returns no partial replies, closes and sets `UnknownOutcome=true`; reconcile rather than automatically retrying. A known WATCH abort is `Ok=false, Committed=false, UnknownOutcome=false`. No durability, failover, cluster, consensus or exactly-once guarantee.
+
+`integration/RunAuthTransaction.sh` starts only its own synthetic ACL Redis on a random loopback port, verifies child PID through authenticated INFO, disables persistence, uses an owned temporary directory and removes just its own process/build/credentials. Local Redis 8.0.2 actual VM/native both passed wrong auth/closed client, explicit reconnect, committed ordered results, execution WRONGTYPE with later successful command, zero-write local validation, queue rejection before EXEC, and WATCH conflict. Existing local Redis service was untouched. One new local TCP mock test (four cases: pre-EXEC EOF, post-EXEC EOF, malformed reply count, post-EXEC timeout) plus 14 affected existing tests passed independently in VM/native (15 each). Strict package and both consumer checks passed. Compiler SHA-256 `7b7948e17b5af4ac9f3f05f23da18bb39e177109dc383368745f605794756e7a`. No remote service, actual user credentials, TLS, WBC, Linux or Windows acceptance.

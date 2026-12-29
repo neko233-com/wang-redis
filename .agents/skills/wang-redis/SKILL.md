@@ -9,27 +9,29 @@ description: "Use bounded RESP2 local auth, Redis pipelines, checked transaction
 Use the exact package API, not a guessed standard-library equivalent.
 
 - Package: `wang-redis`, manifest version `0.1.0`, entry `src/lib.wang`.
-- Source revision: `368c25807c661b1b6fad2db806f1ede9b69ab849` (reviewed source, not a release tag).
-- Catalog source evidence: `368c25807c661b1b6fad2db806f1ede9b69ab849` (historical proof may differ from the source revision).
+- Source revision: `0d63e34e74d922eec301cbded515dbc72ec375ed` (reviewed source, not a release tag).
+- Catalog source evidence: `0d63e34e74d922eec301cbded515dbc72ec375ed` (historical proof may differ from the source revision).
 - Declared dependency aliases: none. Preserve a checked lock and the configured shared cache.
 - Read `wang.toml`, `src/lib.wang`, and `README.md` before implementing a consumer; exact signatures and limitations live there. Relative imports are case-sensitive.
 - For a new consumer, the named-ref descriptor is `redis = { git = "https://github.com/neko233-com/wang-redis", branch = "main" }` under `[dependencies]`. Verify the resolved commit against the source you reviewed and retain its exact lock. Import with `import redis;`. Do not silently update an existing lock.
 
 ## Choose the API
 
-`Connect`, `TryCommand`, `TryPipeline`, `AcquireLease`, `ClaimOnce`, `Close`, `ConnectLocalAuthenticated`, `TryTransaction`
+`Connect`, `TryCommand`, `TryPipeline`, `AcquireLease`, `ClaimOnce`, `Close`, `ConnectLocalAuthenticated`, `TryTransaction`, `ConnectLocalSubscribed`, `Receive`, `ReceiveWithCancellation`, `BeginUnsubscribe`
 
 - Use one RedisClient owner per socket. TryPipeline prevalidates its allowlisted single-response commands and returns ordered replies including server errors.
 - Check UnknownOutcome before recovery; return/close the connection on transport failure. Use fixed synthetic keys for disposable tests.
 - ConnectLocalAuthenticated requires canonical 127.0.0.1:port and explicit credentials; do not log or expose credentials. TryTransaction validates queue before EXEC; inspect every reply including runtime command errors, WATCH abort and UnknownOutcome, never automatically retry. Use integration/RunAuthTransaction.sh with only disposable local Redis.
+- Use ConnectLocalSubscribed for a separate single-channel subscriber; Receive or ReceiveWithCancellation returns one bounded binary Payload with Utf8 flag, idle distinct from partial frame/timeout. BeginUnsubscribe then continue receiving until exact ACK, including queued messages, or close explicitly. Run integration/RunSubscription.sh only against its own disposable ACL Redis.
 
 ## Boundaries
 
 - No automatic replay, TLS or cluster/failover guarantee. Pipeline transport uncertainty is not exactly-once delivery.
 - Plaintext AUTH only explicit trusted localhost; no TLS/remote auth. MULTI/EXEC has no execution-error rollback or exactly-once guarantee; before EXEC failure sends no transactional writes, after attempt uncertainty must be reconciled.
+- Subscription is non-durable, no replay or automatic reconnect; slow reader, malformed/oversized/partial frame and token cancellation fail closed. One channel only, no pattern/multi-channel/RESP3/TLS.
 
 ## Local validation
 
-- Start with `wang check .`; run only the affected existing test group(s): `tests/Redis.test.wang`, `tests/Transaction.test.wang`.
+- Start with `wang check .`; run only the affected existing test group(s): `tests/Redis.test.wang`, `tests/Subscription.test.wang`, `tests/Transaction.test.wang`.
 - Example from repo root: `wang test tests/Redis.test.wang --strict -j 1` and `wang test tests/Redis.test.wang --strict --native -j 1`. These are commands, not new verification receipts. Use only the changed test group during development; use explicit synthetic/local service fixtures and remove only owned scratch processes/files.
 - If the checked compiler or dependency rejects older syntax, migrate intentionally with tests; never disable ownership to hide a diagnostic. Do not claim TLS, live service, platform or production acceptance beyond actual evidence.

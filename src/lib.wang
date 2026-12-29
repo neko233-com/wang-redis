@@ -112,6 +112,23 @@ pub class RedisClient {
         return result;
     }
 
+    // Canonical fixed jobs script, bounded transport only. Lua errors can be
+    // partial writes; never disclose server text and never replay automatically.
+    pub fn TryJobOperation(namespace:string,capacity:int32,maxAttempts:int32,operation:string,id:string,data:string,delay:int64,token:string,timeoutMs:int32) -> JobScriptResult {
+        if (self.closed) { return JobScriptFailure("connection_closed",false); }
+        if (!JobIdentifier(namespace,96)||capacity<1||capacity>4096||maxAttempts<1||maxAttempts>1000||timeoutMs<1||timeoutMs>60000||!ValidJobOperation(operation,id,data,delay,token)) { return JobScriptFailure("invalid_job_operation",false); }
+        const wire=RespEncode(["EVAL",JobScript(),"7",namespace+":meta",namespace+":payload",namespace+":state",namespace+":attempt",namespace+":token",namespace+":ready",namespace+":lease",operation,ToString(capacity),ToString(maxAttempts),id,data,ToString(delay),token]).AsBytes();
+        if (wire.Len()>65536) { return JobScriptFailure("request_limit",false); }
+        const deadline=Time.NowUs()+(timeoutMs as int64)*1000;
+        Net.TcpSetNonblocking(self.handle,true);
+        if (!SendBounded(self.handle,wire,deadline)) { const error=TransportError(deadline,"redis_error"); self.Close(); return JobScriptFailure(error,true); }
+        const reader=new Reader { Socket:self.handle, OnSocket:true, Source:Bytes.New(0), Position:0, Remaining:Math.Imin(self.limit,65536) as int32, Nodes:32, DeadlineUs:deadline, Poll:SocketPoll(self.handle), One:Bytes.New(1) };
+        const reply=reader.ParseReply(0);
+        if (!reply.Ok) { const error=TransportError(deadline,"redis_error"); self.Close(); return JobScriptFailure(error,true); }
+        Net.TcpSetNonblocking(self.handle,false);
+        return new JobScriptResult { Ok:true, UnknownOutcome:false, Error:"", Value:reply.Value };
+    }
+
     pub fn Command(args: [string]) -> json {
         var reply = self.TryCommand(args);
         if (!reply.Ok) { Panic("redis: " + reply.Error); }
@@ -364,6 +381,176 @@ fn SendBounded(socket:int64,data:bytes,deadline:int64) -> bool {
     }
     return offset==data.Len();
 }
+
+// Fixed jobs capability only; no user-provided script or arbitrary key list.
+fn JobIdentifier(value:string,maximum:int32) -> bool {
+    const data=value.AsBytes(); if (data.Len()<1 || data.Len()>maximum) { return false; }
+    for i in 0..data.Len() { const c=data[i]; if (!((c>=48&&c<=57)||(c>=65&&c<=90)||(c>=97&&c<=122)||c==45||c==95||c==58)) { return false; } }
+    return true;
+}
+fn JobToken(value:string) -> bool {
+    const data=value.AsBytes(); if (data.Len()<1 || data.Len()>19 || data[0]==48) { return false; }
+    var n:int64=0; const maximum:int64=9223372036854775807;
+    for i in 0..data.Len() { const digit=(data[i]-48) as int64; if (digit<0 || digit>9 || n>(maximum-digit)/10) { return false; } n=n*10+digit; }
+    return n>0;
+}
+fn ValidJobOperation(operation:string,id:string,data:string,delay:int64,token:string) -> bool {
+    if (operation=="claim") { return id=="" && data=="" && token=="" && delay>=1 && delay<=86400000; }
+    if (!JobIdentifier(id,128)) { return false; }
+    if (operation=="enqueue") { return token=="" && data.AsBytes().Len()<=16384 && utf8.valid(data.AsBytes()) && delay>=0 && delay<=604800000; }
+    if (data!="") { return false; }
+    if (operation=="forget") { return token=="" && delay==0; }
+    if (!JobToken(token)) { return false; }
+    if (operation=="ack") { return delay==0; }
+    if (operation=="nack") { return delay>=0 && delay<=604800000; }
+    if (operation=="renew") { return delay>=1 && delay<=86400000; }
+    return false;
+}
+pub class JobScriptResult { Ok:bool; UnknownOutcome:bool; Error:string; Value:json; }
+fn JobScriptFailure(error:string,unknown:bool) -> JobScriptResult {
+    return new JobScriptResult { Ok:false, UnknownOutcome:unknown, Error:error, Value:Json.Null() };
+}
+
+// KEYS are seven explicit reserved keys. Lua never constructs Redis keys,
+// uses Redis TIME with a nondecreasing stored observation, and gets the exact
+// int64 fencing token as a Redis string after HINCRBY (Lua numbers are not exact).
+fn JobScript() -> string {
+    return r#"
+local meta,payload,state,attempt,token,ready,lease=unpack(KEYS)
+local operation,capacity,max_attempts,id,data,delay,requested_token=unpack(ARGV)
+local function number(n) return string.format('%.0f',n) end
+local function corrupt() return {'corrupt'} end
+local c=redis.call('HGET',meta,'capacity')
+if not c then
+  if redis.call('EXISTS',meta,payload,state,attempt,token,ready,lease)~=0 then return corrupt() end
+  redis.call('HSET',meta,'capacity',capacity,'max_attempts',max_attempts,'token','0','last_now','0')
+elseif c~=capacity or redis.call('HGET',meta,'max_attempts')~=max_attempts then
+  return {'configuration_mismatch'}
+end
+local maximum=tonumber(max_attempts)
+local counter=redis.call('HGET',meta,'token')
+local prior=tonumber(redis.call('HGET',meta,'last_now'))
+if not counter or not string.match(counter,'^%d+$') or (#counter>1 and string.sub(counter,1,1)=='0') or
+   #counter>19 or (#counter==19 and counter>'9223372036854775807') or
+   not prior or prior<0 or prior~=math.floor(prior) then return corrupt() end
+local now_parts=redis.call('TIME')
+local now=math.max(prior,tonumber(now_parts[1])*1000+math.floor(tonumber(now_parts[2])/1000))
+if now>9007198649940991 then return corrupt() end
+redis.call('HSET',meta,'last_now',number(now))
+
+if operation=='enqueue' then
+  local previous=redis.call('HGET',payload,id)
+  if previous then
+    local status=redis.call('HGET',state,id)
+    local tries=tonumber(redis.call('HGET',attempt,id))
+    local active=redis.call('HGET',token,id)
+    local rscore=redis.call('ZSCORE',ready,id)
+    local lscore=redis.call('ZSCORE',lease,id)
+    if not tries or tries<0 or tries>maximum or tries~=math.floor(tries) then return corrupt() end
+    if status=='Ready' then
+      if not rscore or lscore or active or tries>=maximum then return corrupt() end
+    elseif status=='Leased' then
+      if rscore or not lscore or not active or tries<1 then return corrupt() end
+    elseif status=='Completed' or status=='Failed' then
+      if rscore or lscore or active then return corrupt() end
+    else return corrupt() end
+    if previous==data then return {'duplicate'} end
+    return {'conflict'}
+  end
+  if redis.call('HLEN',payload)>=tonumber(capacity) then return {'full'} end
+  if redis.call('HEXISTS',state,id)~=0 or redis.call('HEXISTS',attempt,id)~=0 or
+     redis.call('HEXISTS',token,id)~=0 or redis.call('ZSCORE',ready,id) or redis.call('ZSCORE',lease,id) then return corrupt() end
+  redis.call('HSET',payload,id,data)
+  redis.call('HSET',state,id,'Ready')
+  redis.call('HSET',attempt,id,'0')
+  redis.call('ZADD',ready,now+tonumber(delay),id)
+  return {'ok'}
+end
+
+if operation=='claim' then
+  -- Bound expiry maintenance; if more expired items remain, report that
+  -- explicitly instead of claiming out of deadline order.
+  local expired=redis.call('ZRANGEBYSCORE',lease,'-inf',now,'WITHSCORES','LIMIT',0,64)
+  for i=1,#expired,2 do
+    local key=expired[i]
+    local tries=tonumber(redis.call('HGET',attempt,key))
+    if redis.call('HGET',state,key)~='Leased' or not redis.call('HGET',token,key) or
+       not redis.call('HGET',payload,key) or not tries or tries<1 or tries>maximum or tries~=math.floor(tries) or
+       redis.call('ZSCORE',ready,key) then return corrupt() end
+  end
+  for i=1,#expired,2 do
+    local key=expired[i]
+    local tries=tonumber(redis.call('HGET',attempt,key))
+    redis.call('ZREM',lease,key)
+    redis.call('HDEL',token,key)
+    if tries>=maximum then redis.call('HSET',state,key,'Failed')
+    else
+      redis.call('HSET',state,key,'Ready')
+      redis.call('ZADD',ready,expired[i+1],key)
+    end
+  end
+  if redis.call('ZCOUNT',lease,'-inf',now)>0 then return {'maintenance'} end
+  local due=redis.call('ZRANGEBYSCORE',ready,'-inf',now,'LIMIT',0,1)
+  if #due==0 then return {'empty'} end
+  local key=due[1]
+  local tries=tonumber(redis.call('HGET',attempt,key))
+  local text=redis.call('HGET',payload,key)
+  if redis.call('HGET',state,key)~='Ready' or not text or not tries or tries<0 or
+     tries>=maximum or tries~=math.floor(tries) or redis.call('ZSCORE',lease,key) or
+     redis.call('HEXISTS',token,key)~=0 then return corrupt() end
+  local increment=redis.pcall('HINCRBY',meta,'token',1)
+  if type(increment)=='table' and increment.err then return {'token_failure'} end
+  local fence=redis.call('HGET',meta,'token')
+  if not fence then return corrupt() end
+  local expires=now+tonumber(delay)
+  redis.call('ZREM',ready,key)
+  redis.call('HSET',state,key,'Leased')
+  redis.call('HSET',attempt,key,number(tries+1))
+  redis.call('HSET',token,key,fence)
+  redis.call('ZADD',lease,expires,key)
+  return {'claimed',key,text,number(tries+1),fence,number(expires)}
+end
+
+if operation=='ack' or operation=='nack' or operation=='renew' then
+  if redis.call('HEXISTS',payload,id)==0 then return {'missing'} end
+  local expires=tonumber(redis.call('ZSCORE',lease,id))
+  if redis.call('HGET',state,id)~='Leased' or redis.call('HGET',token,id)~=requested_token or
+     not expires or expires<=now then return {'stale_lease'} end
+  local tries=tonumber(redis.call('HGET',attempt,id))
+  if not tries or tries<1 or tries>maximum or tries~=math.floor(tries) or redis.call('ZSCORE',ready,id) then return corrupt() end
+  if operation=='renew' then
+    local renewed=now+tonumber(delay)
+    if renewed<expires then return {'invalid_expiry'} end
+    redis.call('ZADD',lease,renewed,id)
+    return {'renewed',number(renewed)}
+  end
+  redis.call('ZREM',lease,id)
+  redis.call('HDEL',token,id)
+  if operation=='ack' then redis.call('HSET',state,id,'Completed')
+  elseif tries>=maximum then redis.call('HSET',state,id,'Failed')
+  else
+    redis.call('HSET',state,id,'Ready')
+    redis.call('ZADD',ready,now+tonumber(delay),id)
+  end
+  return {'ok'}
+end
+if operation=='forget' then
+  if redis.call('HEXISTS',payload,id)==0 then return {'missing'} end
+  local status=redis.call('HGET',state,id)
+  if status~='Completed' and status~='Failed' then
+    if status~='Ready' and status~='Leased' then return corrupt() end
+    return {'not_terminal'}
+  end
+  if redis.call('HEXISTS',token,id)~=0 or redis.call('ZSCORE',ready,id) or redis.call('ZSCORE',lease,id) then return corrupt() end
+  redis.call('HDEL',payload,id)
+  redis.call('HDEL',state,id)
+  redis.call('HDEL',attempt,id)
+  return {'ok'}
+end
+return {'invalid_operation'}
+"#;
+}
+
 fn PipelineAllowed(command: string) -> bool {
     var c = command.ToUpper();
     return c=="PING" || c=="GET" || c=="MGET" || c=="SET" || c=="MSET" ||

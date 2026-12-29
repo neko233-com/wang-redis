@@ -1,0 +1,23 @@
+import "../src/Lib.wang" as Redis;
+fn main() {
+    const args=Os.Args(); AssertEq(args.Len(),4);
+    const endpoint=args[0]; const user=args[1]; const pass=args[2]; const ns=args[3];
+    const wrong=Redis.ConnectLocalAuthenticated(endpoint,user,pass+"wrong",1000,65536); Assert(!wrong.Ok);
+    const a=Redis.ConnectLocalAuthenticated(endpoint,user,pass,1000,65536); Assert(a.Ok);
+    const b=Redis.ConnectLocalAuthenticated(endpoint,user,pass,1000,65536); Assert(b.Ok);
+    const first=a.Client; const second=b.Client;
+    const enqueued=first.TryJobOperation(ns,2,2,"enqueue","job","测试",0,"",1000); Assert(enqueued.Ok); AssertEq(Json.AsString(Json.Get(enqueued.Value,"[0]")),"ok");
+    const absent=first.TryJobOperation(ns,2,2,"enqueue","job","other",0,"",1000); Assert(absent.Ok); AssertEq(Json.AsString(Json.Get(absent.Value,"[0]")),"conflict");
+    const claimed=second.TryJobOperation(ns,2,2,"claim","","",1000,"",1000); Assert(claimed.Ok); AssertEq(Json.AsString(Json.Get(claimed.Value,"[0]")),"claimed");
+    AssertEq(Json.AsString(Json.Get(claimed.Value,"[2]")),"测试");
+    const token=Json.AsString(Json.Get(claimed.Value,"[4]"));
+    const empty=first.TryJobOperation(ns,2,2,"claim","","",1000,"",1000); Assert(empty.Ok); AssertEq(Json.AsString(Json.Get(empty.Value,"[0]")),"empty");
+    const ack=second.TryJobOperation(ns,2,2,"ack","job","",0,token,1000); Assert(ack.Ok); AssertEq(Json.AsString(Json.Get(ack.Value,"[0]")),"ok");
+    const removed=first.TryJobOperation(ns,2,2,"forget","job","",0,"",1000); Assert(removed.Ok); AssertEq(Json.AsString(Json.Get(removed.Value,"[0]")),"ok");
+    // ACL denies outside namespace; script may have executed partway: unknown
+    // is conservative. Connection closes, fresh explicit session remains usable.
+    const denied=second.TryJobOperation("outside",2,2,"enqueue","job","payload",0,"",1000); Assert(!denied.Ok && denied.UnknownOutcome); AssertEq(denied.Error,"redis_error");
+    const closed=second.TryJobOperation(ns,2,2,"claim","","",1000,"",1000); Assert(!closed.Ok && !closed.UnknownOutcome); AssertEq(closed.Error,"connection_closed");
+    AssertEq(first.Ping(),"PONG"); first.Close(); second.Close();
+    Io.Println("Fixed jobs script authenticated ACL lifecycle verified");
+}

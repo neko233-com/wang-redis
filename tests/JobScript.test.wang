@@ -1,0 +1,50 @@
+import "../src/Lib.wang" as Redis;
+
+@Test
+fn FixedJobScriptAdmission() {
+    const listener=Net.TcpListen("127.0.0.1:0");
+    const socket=Net.TcpConnect(Net.LocalAddr(listener));
+    const peer=Net.TcpAccept(listener);
+    Net.SetTimeout(peer,1000);
+    const client=Redis.AdoptSocket(socket,4096,1000);
+    Assert(!client.TryJobOperation("outside space",8,2,"enqueue","job","x",0,"",100).UnknownOutcome);
+    Assert(!client.TryJobOperation("fixture:jobs",8,2,"eval","job","x",0,"",100).UnknownOutcome);
+    Assert(!client.TryJobOperation("fixture:jobs",8,2,"ack","job","",0,"9223372036854775808",100).UnknownOutcome);
+    Assert(!client.TryJobOperation("fixture:jobs",8,2,"claim","unexpected","",100,"",100).UnknownOutcome);
+    Assert(!client.TryJobOperation("fixture:jobs",8,2,"forget","job","",0,"",0).UnknownOutcome);
+    client.Close(); AssertEq(Net.TcpRecv(peer,1024),""); Net.Close(peer); Net.Close(listener);
+}
+
+@Test
+fn FixedJobScriptUnknownClosesWithoutReplay() {
+    const listener=Net.TcpListen("127.0.0.1:0");
+    const socket=Net.TcpConnect(Net.LocalAddr(listener));
+    const peer=Net.TcpAccept(listener);
+    Net.SetTimeout(peer,1000);
+    const client=Redis.AdoptSocket(socket,4096,1000);
+    Net.TcpSend(peer,"-ERR synthetic-private-marker\r\n");
+    const result=client.TryJobOperation("fixture:jobs",8,2,"enqueue","job","payload",0,"",100);
+    Assert(!result.Ok && result.UnknownOutcome); AssertEq(result.Error,"redis_error");
+    const closed=client.TryJobOperation("fixture:jobs",8,2,"enqueue","job","payload",0,"",100);
+    Assert(!closed.Ok && !closed.UnknownOutcome); AssertEq(closed.Error,"connection_closed");
+    var data=""; while (true) { const part=Net.TcpRecv(peer,4096); if (part=="") { break; } data+=part; }
+    AssertEq(data.Split("\r\n$4\r\nEVAL\r\n").Len(),2); Assert(data.Contains("fixture:jobs:meta"));
+    client.Close(); Net.Close(peer); Net.Close(listener);
+}
+
+@Test
+fn FixedJobScriptDeadlineClosesWithoutReplay() {
+    const listener=Net.TcpListen("127.0.0.1:0");
+    const socket=Net.TcpConnect(Net.LocalAddr(listener));
+    const peer=Net.TcpAccept(listener);
+    Net.SetTimeout(peer,1000);
+    const client=Redis.AdoptSocket(socket,4096,1000);
+    const before=Time.NowUs();
+    const result=client.TryJobOperation("fixture:jobs",8,2,"claim","","",500,"",30);
+    Assert(!result.Ok && result.UnknownOutcome); AssertEq(result.Error,"timeout"); Assert(Time.NowUs()-before<500000);
+    const closed=client.TryJobOperation("fixture:jobs",8,2,"claim","","",500,"",30);
+    Assert(!closed.Ok && !closed.UnknownOutcome); AssertEq(closed.Error,"connection_closed");
+    var data=""; while (true) { const part=Net.TcpRecv(peer,4096); if (part=="") { break; } data+=part; }
+    AssertEq(data.Split("\r\n$4\r\nEVAL\r\n").Len(),2);
+    client.Close(); Net.Close(peer); Net.Close(listener);
+}

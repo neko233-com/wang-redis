@@ -114,3 +114,5 @@ subscribed；全部退订最后 `unsubscribed` 关闭。重复控制、非法子
 当前已验证桌面 Wang：每个新 session/lease/idempotency token 独立 Crypto.SecureRandomBytes(32)，成功 Result 原字节 Crypto.HexEncode 得64位小写 hex。熵失败未派发，不自动重试旧操作；存储 API 保持显式令牌，不内部生成或记录、不授予认证，不使用旧 UUID/Random 作为 bearer。
 
 `TrustedRedisWireFactory.Open` 返回全新独立所有权 wire，根引擎只借用工厂完成 admission，并在同一绝对截止时间内固定 AUTH；该调用者提供 wire 的嵌入边界不证明 TLS/远端身份。复用原有界 pipeline/transaction/固定 job/session/quota/lease/idempotency/Streams/二进制 publish 及 RESP 解析，未增加任意脚本接口。wire-backed owner 拒绝旧 raw TryCommand，显式本地明文与独立订阅/取消保持。未知关闭、不隐式重试/重连。严格 ownership，新增 mock1/1及33个直接相关旧测试 VM/native stock0各通过，根不宣称 verified TLS。
+
+wire-backed pipeline/transaction 保留顺序和已知 server-error 区分，顶层服务端错误正文固定 redacted `server_error`；明确本地兼容解析器保留历史文本语义。不记录凭证或业务数据。新增 mock、原解析/pipeline14项各 VM/native 定向通过。

@@ -347,3 +347,9 @@ remain separate. Each operation has existing byte/node/deadline caps; unknown
 closes, no implicit retry or reconnect. New mock exact AUTH + pipeline/no
 replay1/1 and 33 directly affected prior local tests each VM/native stock0;
 strict ownership. No TLS verification claim at this root boundary.
+
+Wire-backed pipeline/transaction replies preserve ordered result types and
+known server-error distinction but replace top-level server error detail with
+fixed `server_error`; legacy explicitly local parser preserves historical
+server error text. Never log credential or request/response values. Targeted
+new mock and legacy parser/pipeline14 tests each VM/native stock0 passed.

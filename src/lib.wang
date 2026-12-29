@@ -71,7 +71,7 @@ pub class RedisClient {
         }
         var data = RespEncode(args).AsBytes();
         if (!SendWire(self.handle, data)) { self.Close(); return Fail("send_failed"); }
-        var reader = new Reader { Wire:self.wire, Socket:self.handle, OnSocket: true, Source: Bytes.New(0), Position: 0, Remaining: self.limit, Nodes: 4096, DeadlineUs: 0, Poll: new PollState { Data:Bytes.New(0) }, One:Bytes.New(1) };
+        var reader = new Reader { RedactErrors:self.handle<=0, Wire:self.wire, Socket:self.handle, OnSocket: true, Source: Bytes.New(0), Position: 0, Remaining: self.limit, Nodes: 4096, DeadlineUs: 0, Poll: new PollState { Data:Bytes.New(0) }, One:Bytes.New(1) };
         var result = reader.ParseReply(0);
         if (!result.Ok && !result.ServerError) { self.Close(); }
         return result;
@@ -106,7 +106,7 @@ pub class RedisClient {
             self.Close(); return new PipelineResult { Ok: false, UnknownOutcome: true, Error: TransportError(deadline, "send_failed"), Replies: replies };
         }
         // Cumulative byte and node budgets across all responses, not per reply.
-        var reader = new Reader { Wire:self.wire, Socket:self.handle, OnSocket: true, Source: Bytes.New(0), Position: 0, Remaining: self.limit, Nodes: 4096, DeadlineUs: deadline, Poll: new PollState{Data:Bytes.New(0)}, One:Bytes.New(1) };
+        var reader = new Reader { RedactErrors:self.handle<=0, Wire:self.wire, Socket:self.handle, OnSocket: true, Source: Bytes.New(0), Position: 0, Remaining: self.limit, Nodes: 4096, DeadlineUs: deadline, Poll: new PollState{Data:Bytes.New(0)}, One:Bytes.New(1) };
         for i in 0..commands.Len() {
             var reply = reader.ParseReply(0);
             if (!reply.Ok && !reply.ServerError) {
@@ -142,7 +142,7 @@ pub class RedisClient {
         if (wire.Len()+32>1048576) { return TransactionFailure("request_limit",false); }
         const deadline=Time.NowUs()+(timeoutMs as int64)*1000;
         self.BeginBounded();
-        var reader=new Reader { Wire:self.wire, Socket:self.handle, OnSocket:true, Source:Bytes.New(0), Position:0, Remaining:self.limit, Nodes:4096, DeadlineUs:deadline, Poll:new PollState{Data:Bytes.New(0)}, One:Bytes.New(1) };
+        var reader=new Reader { RedactErrors:self.handle<=0, Wire:self.wire, Socket:self.handle, OnSocket:true, Source:Bytes.New(0), Position:0, Remaining:self.limit, Nodes:4096, DeadlineUs:deadline, Poll:new PollState{Data:Bytes.New(0)}, One:Bytes.New(1) };
         if (!self.wire.WriteAll(RespEncode(["MULTI"]).AsBytes(),deadline) || !reader.ExpectSimple("OK")) {
             self.Close(); return TransactionFailure(TransportError(deadline,"multi_rejected"),false);
         }
@@ -170,7 +170,7 @@ pub class RedisClient {
         const deadline=Time.NowUs()+(timeoutMs as int64)*1000;
         self.BeginBounded();
         if (!self.wire.WriteAll(wire,deadline)) { const error=TransportError(deadline,"redis_error"); self.Close(); return JobScriptFailure(error,true); }
-        const reader=new Reader { Wire:self.wire, Socket:self.handle, OnSocket:true, Source:Bytes.New(0), Position:0, Remaining:Math.Imin(self.limit,65536) as int32, Nodes:32, DeadlineUs:deadline, Poll:new PollState{Data:Bytes.New(0)}, One:Bytes.New(1) };
+        const reader=new Reader { RedactErrors:self.handle<=0, Wire:self.wire, Socket:self.handle, OnSocket:true, Source:Bytes.New(0), Position:0, Remaining:Math.Imin(self.limit,65536) as int32, Nodes:32, DeadlineUs:deadline, Poll:new PollState{Data:Bytes.New(0)}, One:Bytes.New(1) };
         const reply=reader.ParseReply(0);
         if (!reply.Ok) { const error=TransportError(deadline,"redis_error"); self.Close(); return JobScriptFailure(error,true); }
         self.EndBounded();
@@ -203,7 +203,7 @@ pub class RedisClient {
         const deadline=Time.NowUs()+(timeoutMs as int64)*1000;
         self.BeginBounded();
         if (!self.wire.WriteAll(wire,deadline)) { const code=TransportError(deadline,"redis_error"); self.Close(); return SessionFailure(code,true); }
-        const reader=new Reader { Wire:self.wire, Socket:self.handle, OnSocket:true, Source:Bytes.New(0), Position:0, Remaining:Math.Imin(self.limit,32768) as int32, Nodes:8, DeadlineUs:deadline, Poll:new PollState{Data:Bytes.New(0)}, One:Bytes.New(1) };
+        const reader=new Reader { RedactErrors:self.handle<=0, Wire:self.wire, Socket:self.handle, OnSocket:true, Source:Bytes.New(0), Position:0, Remaining:Math.Imin(self.limit,32768) as int32, Nodes:8, DeadlineUs:deadline, Poll:new PollState{Data:Bytes.New(0)}, One:Bytes.New(1) };
         const reply=reader.ParseReply(0);
         if (!reply.Ok) { const code=TransportError(deadline,"redis_error"); self.Close(); return SessionFailure(code,true); }
         const result=ParseSessionReply(operation,reply.Value,ttlMs);
@@ -223,7 +223,7 @@ pub class RedisClient {
         const deadline=Time.NowUs()+(timeoutMs as int64)*1000;
         self.BeginBounded();
         if (!self.wire.WriteAll(wire,deadline)) { const code=TransportError(deadline,"redis_error"); self.Close(); return QuotaFailure(code,true); }
-        const reader=new Reader { Wire:self.wire, Socket:self.handle, OnSocket:true, Source:Bytes.New(0), Position:0, Remaining:Math.Imin(self.limit,1024) as int32, Nodes:8, DeadlineUs:deadline, Poll:new PollState{Data:Bytes.New(0)}, One:Bytes.New(1) };
+        const reader=new Reader { RedactErrors:self.handle<=0, Wire:self.wire, Socket:self.handle, OnSocket:true, Source:Bytes.New(0), Position:0, Remaining:Math.Imin(self.limit,1024) as int32, Nodes:8, DeadlineUs:deadline, Poll:new PollState{Data:Bytes.New(0)}, One:Bytes.New(1) };
         const reply=reader.ParseReply(0);
         if (!reply.Ok) { const code=TransportError(deadline,"redis_error"); self.Close(); return QuotaFailure(code,true); }
         const result=ParseQuotaReply(reply.Value,limit,windowMs,cost);
@@ -252,7 +252,7 @@ pub class RedisClient {
         const deadline=Time.NowUs()+(timeoutMs as int64)*1000;
         self.BeginBounded();
         if (!self.wire.WriteAll(wire,deadline)) { const code=TransportError(deadline,"redis_error"); self.Close(); return NamedLeaseFailure(code,true); }
-        const reader=new Reader { Wire:self.wire, Socket:self.handle, OnSocket:true, Source:Bytes.New(0), Position:0, Remaining:Math.Imin(self.limit,1024) as int32, Nodes:8, DeadlineUs:deadline, Poll:new PollState{Data:Bytes.New(0)}, One:Bytes.New(1) };
+        const reader=new Reader { RedactErrors:self.handle<=0, Wire:self.wire, Socket:self.handle, OnSocket:true, Source:Bytes.New(0), Position:0, Remaining:Math.Imin(self.limit,1024) as int32, Nodes:8, DeadlineUs:deadline, Poll:new PollState{Data:Bytes.New(0)}, One:Bytes.New(1) };
         const reply=reader.ParseReply(0);
         if (!reply.Ok) { const code=TransportError(deadline,"redis_error"); self.Close(); return NamedLeaseFailure(code,true); }
         const result=ParseNamedLeaseReply(operation,reply.Value,fence,ttlMs);
@@ -285,7 +285,7 @@ pub class RedisClient {
         const deadline=Time.NowUs()+(timeoutMs as int64)*1000;
         self.BeginBounded();
         if (!self.wire.WriteAll(wire,deadline)) { const code=TransportError(deadline,"redis_error"); self.Close(); return IdempotencyFailure(code,true); }
-        const reader=new Reader { Wire:self.wire, Socket:self.handle, OnSocket:true, Source:Bytes.New(0), Position:0, Remaining:Math.Imin(self.limit,65536) as int32, Nodes:8, DeadlineUs:deadline, Poll:new PollState{Data:Bytes.New(0)}, One:Bytes.New(1) };
+        const reader=new Reader { RedactErrors:self.handle<=0, Wire:self.wire, Socket:self.handle, OnSocket:true, Source:Bytes.New(0), Position:0, Remaining:Math.Imin(self.limit,65536) as int32, Nodes:8, DeadlineUs:deadline, Poll:new PollState{Data:Bytes.New(0)}, One:Bytes.New(1) };
         const reply=reader.ParseReply(0);
         if (!reply.Ok) { const code=TransportError(deadline,"redis_error"); self.Close(); return IdempotencyFailure(code,true); }
         const parsed=ParseIdempotencyReply(operation,reply.Value,encoded,ttlMs);
@@ -303,7 +303,7 @@ pub class RedisClient {
         const deadline=Time.NowUs()+(timeoutMs as int64)*1000;
         self.BeginBounded();
         if (!self.wire.WriteAll(header.AsBytes(),deadline)||!self.wire.WriteAll(payload,deadline)||!self.wire.WriteAll("\r\n".AsBytes(),deadline)) { const code=TransportError(deadline,"stream_send_failed"); self.Close(); return StreamAddFailure(code,true); }
-        const reader=new Reader { Wire:self.wire,Socket:self.handle,OnSocket:true,Source:Bytes.New(0),Position:0,Remaining:Math.Imin(self.limit,1048576) as int32,Nodes:1024,DeadlineUs:deadline,Poll:new PollState{Data:Bytes.New(0)},One:Bytes.New(1) };
+        const reader=new Reader { RedactErrors:self.handle<=0, Wire:self.wire,Socket:self.handle,OnSocket:true,Source:Bytes.New(0),Position:0,Remaining:Math.Imin(self.limit,1048576) as int32,Nodes:1024,DeadlineUs:deadline,Poll:new PollState{Data:Bytes.New(0)},One:Bytes.New(1) };
         const id=reader.StreamBulk(41);
         if (!id.Ok || !utf8.valid(id.Data) || !ValidStreamId(id.Data.AsString(),false) || Time.NowUs()>=deadline) { const code=TransportError(deadline,"invalid_stream_reply"); self.Close(); return StreamAddFailure(code,true); }
         self.EndBounded();
@@ -315,7 +315,7 @@ pub class RedisClient {
         var start="$"; if (fromBeginning) { start="0"; }
         const deadline=Time.NowUs()+(timeoutMs as int64)*1000; self.BeginBounded();
         if (!self.wire.WriteAll(RespEncode(["XGROUP","CREATE",StreamKey(namespace,stream),group,start,"MKSTREAM"]).AsBytes(),deadline)) { const code=TransportError(deadline,"stream_send_failed"); self.Close(); return StreamControlFailure(code,true); }
-        const reader=new Reader { Wire:self.wire,Socket:self.handle,OnSocket:true,Source:Bytes.New(0),Position:0,Remaining:Math.Imin(self.limit,1048576) as int32,Nodes:1024,DeadlineUs:deadline,Poll:new PollState{Data:Bytes.New(0)},One:Bytes.New(1) }; const line=reader.ReadLine();
+        const reader=new Reader { RedactErrors:self.handle<=0, Wire:self.wire,Socket:self.handle,OnSocket:true,Source:Bytes.New(0),Position:0,Remaining:Math.Imin(self.limit,1048576) as int32,Nodes:1024,DeadlineUs:deadline,Poll:new PollState{Data:Bytes.New(0)},One:Bytes.New(1) }; const line=reader.ReadLine();
         if (line.Ok&&Time.NowUs()<deadline) {
             if (line.Text=="+OK") { self.EndBounded(); return StreamControlSuccess("created",0); }
             if (line.Text.StartsWith("-BUSYGROUP ")) { self.EndBounded(); return StreamControlSuccess("already_exists",0); }
@@ -331,7 +331,7 @@ pub class RedisClient {
         if (blockMs>0) { args=["XREADGROUP","GROUP",group,consumer,"COUNT",ToString(count),"BLOCK",ToString(blockMs),"STREAMS",key,">"]; }
         const deadline=Time.NowUs()+(timeoutMs as int64)*1000; self.BeginBounded();
         if (!self.wire.WriteAll(RespEncode(args).AsBytes(),deadline)) { const code=TransportError(deadline,"stream_send_failed"); self.Close(); return StreamReadFailure(code,true); }
-        const reader=new Reader { Wire:self.wire,Socket:self.handle,OnSocket:true,Source:Bytes.New(0),Position:0,Remaining:Math.Imin(self.limit,1048576) as int32,Nodes:1024,DeadlineUs:deadline,Poll:new PollState{Data:Bytes.New(0)},One:Bytes.New(1) };
+        const reader=new Reader { RedactErrors:self.handle<=0, Wire:self.wire,Socket:self.handle,OnSocket:true,Source:Bytes.New(0),Position:0,Remaining:Math.Imin(self.limit,1048576) as int32,Nodes:1024,DeadlineUs:deadline,Poll:new PollState{Data:Bytes.New(0)},One:Bytes.New(1) };
         const result=reader.ParseStreamRead(key,count);
         if (Time.NowUs()>=deadline||result.UnknownOutcome) { const code=TransportError(deadline,result.Code); self.Close(); return StreamReadFailure(code,true); }
         self.EndBounded(); return result;
@@ -344,7 +344,7 @@ pub class RedisClient {
         for i in 0..ids.Len() { wire+=StreamTextBulk(ids[i]); }
         const deadline=Time.NowUs()+(timeoutMs as int64)*1000; self.BeginBounded();
         if (!self.wire.WriteAll(wire.AsBytes(),deadline)) { const code=TransportError(deadline,"stream_send_failed"); self.Close(); return StreamControlFailure(code,true); }
-        const reader=new Reader { Wire:self.wire,Socket:self.handle,OnSocket:true,Source:Bytes.New(0),Position:0,Remaining:Math.Imin(self.limit,1048576) as int32,Nodes:1024,DeadlineUs:deadline,Poll:new PollState{Data:Bytes.New(0)},One:Bytes.New(1) }; const line=reader.ReadLine();
+        const reader=new Reader { RedactErrors:self.handle<=0, Wire:self.wire,Socket:self.handle,OnSocket:true,Source:Bytes.New(0),Position:0,Remaining:Math.Imin(self.limit,1048576) as int32,Nodes:1024,DeadlineUs:deadline,Poll:new PollState{Data:Bytes.New(0)},One:Bytes.New(1) }; const line=reader.ReadLine();
         if (line.Ok&&Time.NowUs()<deadline) {
             if (line.Text.StartsWith("-NOGROUP ")) { self.EndBounded(); return StreamControlFailure("group_missing",false); }
             if (line.Text.StartsWith(":")) { const value=ReadNumber(line.Text.Substr(1,line.Text.Len()-1)); if (value.Ok&&value.Value>=0&&value.Value<=ids.Len()&&line.Text==":"+ToString(value.Value)) { self.EndBounded(); return StreamControlSuccess("acknowledged",value.Value); } }
@@ -359,7 +359,7 @@ pub class RedisClient {
         const args=["XAUTOCLAIM",StreamKey(namespace,stream),group,consumer,ToString(minimumIdleMs),startId,"COUNT",ToString(count)];
         const deadline=Time.NowUs()+(timeoutMs as int64)*1000; self.BeginBounded();
         if (!self.wire.WriteAll(RespEncode(args).AsBytes(),deadline)) { const code=TransportError(deadline,"stream_send_failed"); self.Close(); return StreamReadFailure(code,true); }
-        const reader=new Reader { Wire:self.wire,Socket:self.handle,OnSocket:true,Source:Bytes.New(0),Position:0,Remaining:Math.Imin(self.limit,1048576) as int32,Nodes:1024,DeadlineUs:deadline,Poll:new PollState{Data:Bytes.New(0)},One:Bytes.New(1) };
+        const reader=new Reader { RedactErrors:self.handle<=0, Wire:self.wire,Socket:self.handle,OnSocket:true,Source:Bytes.New(0),Position:0,Remaining:Math.Imin(self.limit,1048576) as int32,Nodes:1024,DeadlineUs:deadline,Poll:new PollState{Data:Bytes.New(0)},One:Bytes.New(1) };
         const result=reader.ParseStreamAutoClaim(count);
         if (Time.NowUs()>=deadline||result.UnknownOutcome) { const code=TransportError(deadline,result.Code); self.Close(); return StreamReadFailure(code,true); }
         self.EndBounded(); return result;
@@ -460,7 +460,7 @@ pub class RedisClient {
         if (!self.wire.WriteAll(header.AsBytes(),deadline) || !self.wire.WriteAll(payload,deadline) || !self.wire.WriteAll("\r\n".AsBytes(),deadline)) {
             const error=TransportError(deadline,"publish_send_failed"); self.Close(); return BinaryPublishFailure(error,true,false);
         }
-        const reader=new Reader { Wire:self.wire, Socket:self.handle, OnSocket:true, Source:Bytes.New(0), Position:0, Remaining:self.limit, Nodes:1, DeadlineUs:deadline, Poll:new PollState{Data:Bytes.New(0)}, One:Bytes.New(1) };
+        const reader=new Reader { RedactErrors:self.handle<=0, Wire:self.wire, Socket:self.handle, OnSocket:true, Source:Bytes.New(0), Position:0, Remaining:self.limit, Nodes:1, DeadlineUs:deadline, Poll:new PollState{Data:Bytes.New(0)}, One:Bytes.New(1) };
         const line=reader.ReadLine();
         if (!line.Ok || line.Text.Len()<2) { const error=TransportError(deadline,"invalid_publish_reply"); self.Close(); return BinaryPublishFailure(error,true,false); }
         if (line.Text.StartsWith("-")) {
@@ -513,7 +513,7 @@ fn OpenLocalAuthenticatedSocket(address:string,username:string,password:string,t
     Net.TcpSetNonblocking(socket,true);
     var auth=RespEncode(["AUTH",password]);
     if (username!="") { auth=RespEncode(["AUTH",username,password]); }
-    var reader=new Reader { Wire:LocalWire(socket), Socket:socket, OnSocket:true, Source:Bytes.New(0), Position:0, Remaining:limit, Nodes:4096, DeadlineUs:deadline, Poll:SocketPoll(socket), One:Bytes.New(1) };
+    var reader=new Reader { RedactErrors:false, Wire:LocalWire(socket), Socket:socket, OnSocket:true, Source:Bytes.New(0), Position:0, Remaining:limit, Nodes:4096, DeadlineUs:deadline, Poll:SocketPoll(socket), One:Bytes.New(1) };
     if (!SendBounded(socket,auth.AsBytes(),deadline) || !reader.ExpectSimple("OK")) {
         Net.Close(socket); return AuthSocketFailure(TransportError(deadline,"authentication_failed"));
     }
@@ -535,7 +535,7 @@ pub fn ConnectOnTrustedWire(factory:TrustedRedisWireFactory,username:string,pass
     const wire=factory.Open(deadline);
     if(!wire.Ready()){wire.Close();return AuthFailure("wire_admission_failed");}
     var auth=RespEncode(["AUTH",password]);if(username!=""){auth=RespEncode(["AUTH",username,password]);}
-    const reader=new Reader{Wire:wire,Socket:-1,OnSocket:true,Source:Bytes.New(0),Position:0,Remaining:Math.Imin(limit,8192) as int32,Nodes:1,DeadlineUs:deadline,Poll:new PollState{Data:Bytes.New(0)},One:Bytes.New(1)};
+    const reader=new Reader{RedactErrors:true,Wire:wire,Socket:-1,OnSocket:true,Source:Bytes.New(0),Position:0,Remaining:Math.Imin(limit,8192) as int32,Nodes:1,DeadlineUs:deadline,Poll:new PollState{Data:Bytes.New(0)},One:Bytes.New(1)};
     if(!wire.WriteAll(auth.AsBytes(),deadline)||!reader.ExpectSimple("OK")||Time.NowUs()>=deadline){wire.Close();return AuthFailure(TransportError(deadline,"authentication_failed"));}
     return new AuthConnection{Ok:true,Error:"",Client:new RedisClient{handle:-1,closed:false,limit:limit,wire:wire}};
 }
@@ -1213,6 +1213,7 @@ class Line {
     Text: string;
 }
 class Reader {
+    RedactErrors:bool;
     Wire:TrustedRedisWire;
     Socket: int64;
     OnSocket: bool;
@@ -1356,7 +1357,8 @@ class Reader {
         if (kind == "+") { return new Reply { Ok: true, ServerError: false, Error: "", Value: Json.FromString(body) }; }
         if (kind == "-") {
             if (depth != 0) { return Fail("nested_error_unsupported"); }
-            return new Reply { Ok: false, ServerError: true, Error: body, Value: Json.Null() };
+            var code=body;if(self.RedactErrors){code="server_error";}
+            return new Reply { Ok: false, ServerError: true, Error: code, Value: Json.Null() };
         }
         if (kind != ":" && kind != "$" && kind != "*") { return Fail("unknown_resp_type"); }
         var number = ReadNumber(body);
@@ -1477,7 +1479,7 @@ fn SubscriptionFrameFailure(idle:bool) -> SubscriptionFrame {
     return new SubscriptionFrame { Ok:false, Idle:idle, Kind:"", Channel:"", Payload:Bytes.New(0), Count:0 };
 }
 fn SubscriptionReader(socket:int64,limit:int32,deadline:int64) -> Reader {
-    return new Reader { Wire:LocalWire(socket), Socket:socket, OnSocket:true, Source:Bytes.New(0), Position:0, Remaining:limit, Nodes:4, DeadlineUs:deadline, Poll:SocketPoll(socket), One:Bytes.New(1) };
+    return new Reader { RedactErrors:false, Wire:LocalWire(socket), Socket:socket, OnSocket:true, Source:Bytes.New(0), Position:0, Remaining:limit, Nodes:4, DeadlineUs:deadline, Poll:SocketPoll(socket), One:Bytes.New(1) };
 }
 fn SubscriptionIndex(channels:List<string>,channel:string) -> int32 {
     for i in 0..channels.Len() { if (channels.Get(i)==channel) { return i; } }
@@ -1627,7 +1629,7 @@ pub fn RespDecodeChecked(text: string, limit: int32) -> Reply {
     if (limit <= 0 || limit > 16777216) { return Fail("invalid_limit"); }
     var data = text.AsBytes();
     if (data.Len() > limit) { return Fail("reply_size_limit"); }
-    var reader = new Reader { Wire:LocalWire(-1), Socket:-1, OnSocket: false, Source: data, Position: 0, Remaining: limit, Nodes: 4096, DeadlineUs: 0, Poll: new PollState { Data:Bytes.New(0) }, One:Bytes.New(1) };
+    var reader = new Reader { RedactErrors:false, Wire:LocalWire(-1), Socket:-1, OnSocket: false, Source: data, Position: 0, Remaining: limit, Nodes: 4096, DeadlineUs: 0, Poll: new PollState { Data:Bytes.New(0) }, One:Bytes.New(1) };
     var result = reader.ParseReply(0);
     if ((result.Ok || result.ServerError) && reader.Position != data.Len()) { return Fail("trailing_bytes"); }
     return result;

@@ -108,3 +108,7 @@ subscribed；全部退订最后 `unsubscribed` 关闭。重复控制、非法子
 频道全量精确订阅/退订。相邻单频道及二进制发布/取消/ACL 拒绝同 fixture
 通过。新增 8 TCP 场景 VM/native 定向通过，旧单频道1测试也通过，
 严格 ownership；仅清理自有 Redis、ACL 和 scratch。
+
+## 显式操作系统安全随机数
+
+当前已验证桌面 Wang：每个新 session/lease/idempotency token 独立 Crypto.SecureRandomBytes(32)，成功 Result 原字节 Crypto.HexEncode 得64位小写 hex。熵失败未派发，不自动重试旧操作；存储 API 保持显式令牌，不内部生成或记录、不授予认证，不使用旧 UUID/Random 作为 bearer。

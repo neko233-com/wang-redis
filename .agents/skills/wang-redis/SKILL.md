@@ -9,7 +9,7 @@ description: "Use bounded RESP2 local auth, Redis pipelines, checked transaction
 Use the exact package API, not a guessed standard-library equivalent.
 
 - Package: `wang-redis`, manifest version `0.1.0`, entry `src/lib.wang`.
-- Source revision: `577a8a657def6bc3d5d4efb11ad8da601aca0b9b` (reviewed source, not a release tag).
+- Source revision: `dd32a954c108517200d5ebce28920c1b65295688` (reviewed source, not a release tag).
 - Catalog source evidence: `577a8a657def6bc3d5d4efb11ad8da601aca0b9b` (historical proof may differ from the source revision).
 - Declared dependency aliases: none. Preserve a checked lock and the configured shared cache.
 - Read `wang.toml`, `src/lib.wang`, and `README.md` before implementing a consumer; exact signatures and limitations live there. Relative imports are case-sensitive.
@@ -31,6 +31,7 @@ Use the exact package API, not a guessed standard-library equivalent.
 - Prefer bounded named lease over legacy AcquireLease raw-key family: caller CSPRNG32B lower-hex owner digest only, derived reserved scope, exact uint64 decimal fence string (length then lex compare, never int64/float), renew/release require owner+fence, nonshortening expiry and explicit exhaustion. Unknown closes/no replay, enforce fencing downstream. Run integration/RunNamedLeaseAcl.sh only disposable local ACL Redis.
 - Request idempotency fixed reserve/inspect/complete uses canonical SHA256 fingerprint, CSPRNG32B owner digest and exact uint64 fence; only Reserved grants work, Pending no new work and Completed cached bytes (16KiB cap, 2x hex). Inspect read-only reconciliation; compare-and-set completion current matching owner/fence, expired new explicit reservation not proof of prior effects. Never replay unknown, use integration/RunIdempotencyStoreAcl.sh disposable local ACL Redis.
 - Redis7+ Streams single payload field reserved stream: AddStreamBinary raw ≤16KiB, CreateStreamGroup explicit beginning/new-only, ReadStreamGroup new COUNT1–32 finite BLOCK (0 omit), AckStream explicit unique IDs, AutoClaimStream bounded idle/cursor and deleted pending IDs; reconcile unknown PEL, never replay/auto trim/ack. Run integration/RunStreamsAcl.sh only disposable local ACL Redis.
+- On verified desktop Wang core777b493d generate each fresh session/lease/idempotency owner token explicitly Crypto.SecureRandomBytes(32), check Result then Crypto.HexEncode (64 lowercase hex), entropy error before dispatch. Do not use UUID/seeded Random or automatically retry an attempted operation.
 
 ## Boundaries
 

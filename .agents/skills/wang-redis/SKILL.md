@@ -9,15 +9,15 @@ description: "Use bounded RESP2 local auth, Redis pipelines, checked transaction
 Use the exact package API, not a guessed standard-library equivalent.
 
 - Package: `wang-redis`, manifest version `0.1.0`, entry `src/lib.wang`.
-- Source revision: `0093b1ee7352a3cc5de4eaf288487f6a2847759c` (reviewed source, not a release tag).
-- Catalog source evidence: `0093b1ee7352a3cc5de4eaf288487f6a2847759c` (historical proof may differ from the source revision).
+- Source revision: `47ee104c1d51f4fd50249f9159a7f01f062367e6` (reviewed source, not a release tag).
+- Catalog source evidence: `47ee104c1d51f4fd50249f9159a7f01f062367e6` (historical proof may differ from the source revision).
 - Declared dependency aliases: none. Preserve a checked lock and the configured shared cache.
 - Read `wang.toml`, `src/lib.wang`, and `README.md` before implementing a consumer; exact signatures and limitations live there. Relative imports are case-sensitive.
 - For a new consumer, the named-ref descriptor is `redis = { git = "https://github.com/neko233-com/wang-redis", branch = "main" }` under `[dependencies]`. Verify the resolved commit against the source you reviewed and retain its exact lock. Import with `import redis;`. Do not silently update an existing lock.
 
 ## Choose the API
 
-`Connect`, `TryCommand`, `TryPipeline`, `AcquireLease`, `ClaimOnce`, `Close`, `ConnectLocalAuthenticated`, `TryTransaction`, `ConnectLocalSubscribed`, `Receive`, `ReceiveWithCancellation`, `BeginUnsubscribe`, `PublishBytesBounded`, `ConnectLocalSubscribedMany`, `BeginUnsubscribeChannels`, `ActiveCount`, `IsSubscribed`
+`Connect`, `TryCommand`, `TryPipeline`, `AcquireLease`, `ClaimOnce`, `Close`, `ConnectLocalAuthenticated`, `TryTransaction`, `ConnectLocalSubscribed`, `Receive`, `ReceiveWithCancellation`, `BeginUnsubscribe`, `PublishBytesBounded`, `ConnectLocalSubscribedMany`, `BeginUnsubscribeChannels`, `ActiveCount`, `IsSubscribed`, `TryJobOperation`
 
 - Use one RedisClient owner per socket. TryPipeline prevalidates its allowlisted single-response commands and returns ordered replies including server errors.
 - Check UnknownOutcome before recovery; return/close the connection on transport failure. Use fixed synthetic keys for disposable tests.
@@ -25,6 +25,7 @@ Use the exact package API, not a guessed standard-library equivalent.
 - Use ConnectLocalSubscribed for a separate single-channel subscriber; Receive or ReceiveWithCancellation returns one bounded binary Payload with Utf8 flag, idle distinct from partial frame/timeout. BeginUnsubscribe then continue receiving until exact ACK, including queued messages, or close explicitly. Run integration/RunSubscription.sh only against its own disposable ACL Redis.
 - Use PublishBytesBounded on a separate idle ordinary socket; raw binary payload and canonical nonnegative subscriber count, known server error redacted, uncertainty closes. Subscriber count is not acknowledgment; never replay automatically.
 - Use ConnectLocalSubscribedMany for an owned snapshot of 1–64 exact channels and checked admission ACKs. BeginUnsubscribeChannels validates a unique active subset; Receive yields messages before each ACK, unsubscribed_channel for partial ACK and unsubscribed for final complete close. Observe State/ActiveCount/IsSubscribed; never mutate owned fields or replay.
+- TryJobOperation is the fixed bounded queue transport used by wang-jobs/redis; prefer that typed wrapper. Exactly seven namespace keys and six operations; no arbitrary script. Unknown after dispatch closes and is never replayed. Use integration/RunJobScriptAcl.sh only with its disposable Redis.
 
 ## Boundaries
 
@@ -34,6 +35,6 @@ Use the exact package API, not a guessed standard-library equivalent.
 
 ## Local validation
 
-- Start with `wang check .`; run only the affected existing test group(s): `tests/BinaryPublish.test.wang`, `tests/MultiSubscription.test.wang`, `tests/Redis.test.wang`, `tests/Subscription.test.wang`, `tests/Transaction.test.wang`.
+- Start with `wang check .`; run only the affected existing test group(s): `tests/BinaryPublish.test.wang`, `tests/JobScript.test.wang`, `tests/MultiSubscription.test.wang`, `tests/Redis.test.wang`, `tests/Subscription.test.wang`, `tests/Transaction.test.wang`.
 - Example from repo root: `wang test tests/BinaryPublish.test.wang --strict -j 1` and `wang test tests/BinaryPublish.test.wang --strict --native -j 1`. These are commands, not new verification receipts. Use only the changed test group during development; use explicit synthetic/local service fixtures and remove only owned scratch processes/files.
 - If the checked compiler or dependency rejects older syntax, migrate intentionally with tests; never disable ownership to hide a diagnostic. Do not claim TLS, live service, platform or production acceptance beyond actual evidence.

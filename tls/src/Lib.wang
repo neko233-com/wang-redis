@@ -5,7 +5,7 @@ import tlsraw;
 class SecureWire implements redis.TrustedRedisWire{
     private readonly pipe:tlsraw.Pipe;
     fn Ready()->bool{return self.pipe.IsVerified();}
-    fn Error()->string{return self.pipe.Error;}
+    fn Error()->string{return self.pipe.LastError();}
     fn ReadByte(deadline:int64)->int32{
         const r=self.pipe.ReadExact(1,deadline);if(!r.Ok||r.Data.Len()!=1){return -1;}return r.Data[0];
     }

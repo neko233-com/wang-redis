@@ -1,0 +1,49 @@
+import "../src/Lib.wang" as Redis;
+fn Worker(endpoint:string,password:string,packed:string,output:Channel<string>) {
+    const values=packed.Split("|"); AssertEq(values.Len(),3);
+    const auth=Redis.ConnectLocalAuthenticated(endpoint,"fixture",password,1000,32768);
+    if (!auth.Ok) { output.Send("auth_failed"); return; }
+    const client=auth.Client; const result=client.AcquireNamedLease(values[0],"race",values[1],3000,1000);
+    output.Send(values[2]+":"+result.Code+":"+result.Fence); client.Close();
+}
+fn LeaseKey(ns:string,subject:string) -> string { return ns+":lease:"+Crypto.Sha256(ToString(ns.AsBytes().Len())+":"+ns+subject); }
+fn main() {
+    const args=Os.Args(); AssertEq(args.Len(),5);
+    const endpoint=args[0]; const password=args[1]; const ns=args[2]; const ownerA=args[3]; const ownerB=args[4];
+    const wrong=Redis.ConnectLocalAuthenticated(endpoint,"fixture",password+"wrong",1000,32768); Assert(!wrong.Ok);
+    const opened=Redis.ConnectLocalAuthenticated(endpoint,"fixture",password,1000,32768); Assert(opened.Ok); const client=opened.Client;
+    const results:Channel<string> = Channel.Create(2);
+    wang func Worker(endpoint,password,ns+"|"+ownerA+"|a",results); wang func Worker(endpoint,password,ns+"|"+ownerB+"|b",results);
+    const first=results.Receive(); const second=results.Receive();
+    Assert((first=="a:acquired:1"&&second=="b:busy:")||(second=="a:acquired:1"&&first=="b:busy:")||(first=="b:acquired:1"&&second=="a:busy:")||(second=="b:acquired:1"&&first=="a:busy:"));
+    var winner=ownerA; var loser=ownerB; if (first=="b:acquired:1"||second=="b:acquired:1") { winner=ownerB; loser=ownerA; }
+    const active=client.Get(LeaseKey(ns,"race")+":active"); AssertEq(active,Crypto.Sha256Hex(winner)+":1"); Assert(!active.Contains(winner));
+    AssertEq(client.ReleaseNamedLease(ns,"race",loser,"1",1000).Code,"stale");
+    AssertEq(client.RenewNamedLease(ns,"race",winner,"1",1,1000).Code,"would_shorten");
+    const renewed=client.RenewNamedLease(ns,"race",winner,"1",4000,1000); Assert(renewed.Ok&&renewed.Applied); AssertEq(renewed.Fence,"1");
+    Assert(client.ReleaseNamedLease(ns,"race",winner,"1",1000).Applied);
+    const expired=client.AcquireNamedLease(ns,"reuse",ownerA,50,1000); Assert(expired.Applied); AssertEq(expired.Fence,"1"); Time.SleepMs(100);
+    // Even reuse of the same opaque owner digest cannot resurrect its old fence.
+    const next=client.AcquireNamedLease(ns,"reuse",ownerA,3000,1000); Assert(next.Applied); AssertEq(next.Fence,"2");
+    AssertEq(client.ReleaseNamedLease(ns,"reuse",ownerA,expired.Fence,1000).Code,"stale");
+    AssertEq(client.RenewNamedLease(ns,"reuse",ownerA,expired.Fence,3000,1000).Code,"stale");
+    AssertEq(client.AcquireNamedLease(ns,"reuse",ownerB,1000,1000).Code,"busy");
+    Assert(client.ReleaseNamedLease(ns,"reuse",ownerA,next.Fence,1000).Applied);
+    // Fixture-only counter seeding; actual application must never edit backing keys.
+    const meta=LeaseKey(ns,"reuse")+":meta"; client.Hset(meta,"fence","9007199254740992");
+    const wide=client.AcquireNamedLease(ns,"reuse",ownerB,3000,1000); Assert(wide.Applied); AssertEq(wide.Fence,"9007199254740993"); Assert(client.ReleaseNamedLease(ns,"reuse",ownerB,wide.Fence,1000).Applied);
+    client.Hset(meta,"fence","18446744073709551614");
+    const maximum=client.AcquireNamedLease(ns,"reuse",ownerB,3000,1000); Assert(maximum.Applied); AssertEq(maximum.Fence,"18446744073709551615"); Assert(client.ReleaseNamedLease(ns,"reuse",ownerB,maximum.Fence,1000).Applied);
+    const exhausted=client.AcquireNamedLease(ns,"reuse",ownerB,3000,1000); Assert(!exhausted.Ok&&!exhausted.Applied&&!exhausted.UnknownOutcome); AssertEq(exhausted.Code,"counter_exhausted"); AssertEq(client.Hget(meta,"fence"),"18446744073709551615");
+    // Actual Lua runtime error after increment: skipped fence, no reuse.
+    const restricted=Redis.ConnectLocalAuthenticated(endpoint,"restricted",password,1000,32768); Assert(restricted.Ok);
+    const uncertain=restricted.Client.AcquireNamedLease(ns,"partial",ownerA,3000,1000); Assert(!uncertain.Ok&&!uncertain.Applied&&uncertain.UnknownOutcome); AssertEq(uncertain.Code,"redis_error");
+    AssertEq(restricted.Client.AcquireNamedLease(ns,"partial",ownerA,3000,1000).Code,"connection_closed");
+    AssertEq(client.Hget(LeaseKey(ns,"partial")+":meta","fence"),"1");
+    const replacement=client.AcquireNamedLease(ns,"partial",ownerB,3000,1000); Assert(replacement.Applied); AssertEq(replacement.Fence,"2"); Assert(client.ReleaseNamedLease(ns,"partial",ownerB,replacement.Fence,1000).Applied);
+    client.Hset(meta,"fence","01"); const corrupt=client.AcquireNamedLease(ns,"reuse",ownerA,1000,1000); Assert(!corrupt.Ok&&!corrupt.Applied&&corrupt.UnknownOutcome); AssertEq(corrupt.Code,"corrupt");
+    AssertEq(client.AcquireNamedLease(ns,"reuse",ownerA,1000,1000).Code,"connection_closed"); client.Close(); restricted.Client.Close();
+    const fresh=Redis.ConnectLocalAuthenticated(endpoint,"fixture",password,1000,32768); Assert(fresh.Ok);
+    const outside=fresh.Client.AcquireNamedLease("outside","subject",ownerA,1000,1000); Assert(!outside.Ok&&outside.UnknownOutcome); AssertEq(outside.Code,"redis_error"); fresh.Client.Close();
+    Io.Println("Named lease ACL concurrent owner/fence, exact uint64, nonshortening renewal and fail-closed partial error passed");
+}

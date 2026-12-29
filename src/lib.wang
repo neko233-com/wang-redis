@@ -144,9 +144,9 @@ pub class RedisClient {
     }
     fn SessionOperation(operation:string,namespace:string,token:string,newToken:string,payload:string,ttlMs:int64,timeoutMs:int32) -> SessionResult {
         if (self.closed) { return SessionFailure("connection_closed",false); }
-        if (!ScopedIdentifier(namespace,96)||!SessionToken(token)||timeoutMs<1||timeoutMs>60000) { return SessionFailure("invalid_session",false); }
+        if (!ScopedIdentifier(namespace,96)||!OpaqueToken(token)||timeoutMs<1||timeoutMs>60000) { return SessionFailure("invalid_session",false); }
         if (operation=="create" && (payload.AsBytes().Len()>16384||!utf8.valid(payload.AsBytes())||ttlMs<1||ttlMs>604800000)) { return SessionFailure("invalid_session",false); }
-        if (operation=="rotate" && (!SessionToken(newToken)||newToken==token||ttlMs<1||ttlMs>604800000)) { return SessionFailure("invalid_session",false); }
+        if (operation=="rotate" && (!OpaqueToken(newToken)||newToken==token||ttlMs<1||ttlMs>604800000)) { return SessionFailure("invalid_session",false); }
         const key=namespace+":session:"+Crypto.Sha256Hex(token);
         var args:[string]=["EVAL",SessionScript(),"1",key,operation,payload,ToString(ttlMs)];
         if (operation=="rotate") { args=["EVAL",SessionScript(),"2",key,namespace+":session:"+Crypto.Sha256Hex(newToken),operation,"",ToString(ttlMs)]; }
@@ -179,6 +179,35 @@ pub class RedisClient {
         const reply=reader.ParseReply(0);
         if (!reply.Ok) { const code=TransportError(deadline,"redis_error"); self.Close(); return QuotaFailure(code,true); }
         const result=ParseQuotaReply(reply.Value,limit,windowMs,cost);
+        if (result.UnknownOutcome) { self.Close(); return result; }
+        Net.TcpSetNonblocking(self.handle,false); return result;
+    }
+
+    // Fixed single-primary named lease with exact uint64 decimal fencing.
+    pub fn AcquireNamedLease(namespace:string,subject:string,ownerToken:string,ttlMs:int64,timeoutMs:int32) -> NamedLeaseResult {
+        return self.NamedLeaseOperation("acquire",namespace,subject,ownerToken,"",ttlMs,timeoutMs);
+    }
+    pub fn RenewNamedLease(namespace:string,subject:string,ownerToken:string,fence:string,ttlMs:int64,timeoutMs:int32) -> NamedLeaseResult {
+        return self.NamedLeaseOperation("renew",namespace,subject,ownerToken,fence,ttlMs,timeoutMs);
+    }
+    pub fn ReleaseNamedLease(namespace:string,subject:string,ownerToken:string,fence:string,timeoutMs:int32) -> NamedLeaseResult {
+        return self.NamedLeaseOperation("release",namespace,subject,ownerToken,fence,0,timeoutMs);
+    }
+    fn NamedLeaseOperation(operation:string,namespace:string,subject:string,ownerToken:string,fence:string,ttlMs:int64,timeoutMs:int32) -> NamedLeaseResult {
+        if (self.closed) { return NamedLeaseFailure("connection_closed",false); }
+        if (!ScopedIdentifier(namespace,96)||!ScopedIdentifier(subject,128)||!OpaqueToken(ownerToken)||timeoutMs<1||timeoutMs>60000) { return NamedLeaseFailure("invalid_lease",false); }
+        if ((operation!="acquire"&&!ValidNamedFence(fence))||(operation!="release"&&(ttlMs<1||ttlMs>86400000))) { return NamedLeaseFailure("invalid_lease",false); }
+        const key=namespace+":lease:"+Crypto.Sha256(ToString(namespace.AsBytes().Len())+":"+namespace+subject);
+        const digest=Crypto.Sha256Hex(ownerToken);
+        const wire=RespEncode(["EVAL",NamedLeaseScript(),"2",key+":meta",key+":active",operation,digest,fence,ToString(ttlMs)]).AsBytes();
+        if (wire.Len()>8192) { return NamedLeaseFailure("request_limit",false); }
+        const deadline=Time.NowUs()+(timeoutMs as int64)*1000;
+        Net.TcpSetNonblocking(self.handle,true);
+        if (!SendBounded(self.handle,wire,deadline)) { const code=TransportError(deadline,"redis_error"); self.Close(); return NamedLeaseFailure(code,true); }
+        const reader=new Reader { Socket:self.handle, OnSocket:true, Source:Bytes.New(0), Position:0, Remaining:Math.Imin(self.limit,1024) as int32, Nodes:8, DeadlineUs:deadline, Poll:SocketPoll(self.handle), One:Bytes.New(1) };
+        const reply=reader.ParseReply(0);
+        if (!reply.Ok) { const code=TransportError(deadline,"redis_error"); self.Close(); return NamedLeaseFailure(code,true); }
+        const result=ParseNamedLeaseReply(operation,reply.Value,fence,ttlMs);
         if (result.UnknownOutcome) { self.Close(); return result; }
         Net.TcpSetNonblocking(self.handle,false); return result;
     }
@@ -610,7 +639,7 @@ pub class SessionResult { Ok:bool; Found:bool; UnknownOutcome:bool; Code:string;
 fn SessionFailure(code:string,unknown:bool) -> SessionResult {
     return new SessionResult { Ok:false, Found:false, UnknownOutcome:unknown, Code:code, Payload:"", TtlMs:0 };
 }
-fn SessionToken(token:string) -> bool {
+fn OpaqueToken(token:string) -> bool {
     const raw=token.AsBytes(); if (raw.Len()!=64) { return false; }
     for i in 0..64 { const c=raw[i]; if (!((c>=48&&c<=57)||(c>=97&&c<=102))) { return false; } }
     return true;
@@ -725,6 +754,115 @@ used=used+cost
 redis.call('HSET',key,'limit',ARGV[1],'window',ARGV[2],'start',number(start),'used',number(used))
 if redis.call('PEXPIREAT',key,finish)~=1 then return {'corrupt'} end
 return {'allowed',number(limit-used),number(retry)}
+"#;
+}
+
+
+pub class NamedLeaseResult { Ok:bool; Applied:bool; UnknownOutcome:bool; Code:string; Fence:string; RemainingMs:int64; ExpiresAtMs:int64; }
+fn NamedLeaseFailure(code:string,unknown:bool) -> NamedLeaseResult {
+    return new NamedLeaseResult { Ok:false, Applied:false, UnknownOutcome:unknown, Code:code, Fence:"", RemainingMs:0, ExpiresAtMs:0 };
+}
+fn NamedLeaseState(code:string,applied:bool,fence:string,remaining:int64,expires:int64) -> NamedLeaseResult {
+    return new NamedLeaseResult { Ok:true, Applied:applied, UnknownOutcome:false, Code:code, Fence:fence, RemainingMs:remaining, ExpiresAtMs:expires };
+}
+fn ValidNamedFence(fence:string) -> bool {
+    const raw=fence.AsBytes(); const maximum="18446744073709551615".AsBytes();
+    if (raw.Len()<1||raw.Len()>20||raw[0]==48) { return false; }
+    for i in 0..raw.Len() { if (raw[i]<48||raw[i]>57) { return false; } }
+    if (raw.Len()==20) { for i in 0..20 { if (raw[i]<maximum[i]) { return true; } if (raw[i]>maximum[i]) { return false; } } }
+    return true;
+}
+fn ParseNamedLeaseReply(operation:string,value:json,requestedFence:string,requestedTtl:int64) -> NamedLeaseResult {
+    if (Json.Type(value)!="array"||Json.Len(value)<1||Json.Type(Json.Get(value,"[0]"))!="string") { return NamedLeaseFailure("invalid_reply",true); }
+    const code=Json.AsString(Json.Get(value,"[0]"));
+    if (code=="acquired"||code=="renewed") {
+        if ((code=="acquired"&&operation!="acquire")||(code=="renewed"&&operation!="renew")||Json.Len(value)!=4) { return NamedLeaseFailure("invalid_reply",true); }
+        for i in 1..4 { if (Json.Type(Json.Get(value,"["+ToString(i)+"]"))!="string") { return NamedLeaseFailure("invalid_reply",true); } }
+        const fence=Json.AsString(Json.Get(value,"[1]")); const ttlText=Json.AsString(Json.Get(value,"[2]")); const expiresText=Json.AsString(Json.Get(value,"[3]"));
+        const ttl=ReadNumber(ttlText); const expires=ReadNumber(expiresText);
+        if (!ValidNamedFence(fence)||(!ttl.Ok)||ttl.Value!=requestedTtl||ttlText!=ToString(ttl.Value)||!expires.Ok||expires.Value<ttl.Value||expires.Value>4503599627370495||expiresText!=ToString(expires.Value)||(operation=="renew"&&fence!=requestedFence)) { return NamedLeaseFailure("invalid_reply",true); }
+        return NamedLeaseState(code,true,fence,ttl.Value,expires.Value);
+    }
+    if (code=="busy"&&operation=="acquire"&&Json.Len(value)==2&&Json.Type(Json.Get(value,"[1]"))=="string") {
+        const text=Json.AsString(Json.Get(value,"[1]")); const ttl=ReadNumber(text);
+        if (!ttl.Ok||ttl.Value<1||ttl.Value>86400000||text!=ToString(ttl.Value)) { return NamedLeaseFailure("invalid_reply",true); }
+        return NamedLeaseState(code,false,"",ttl.Value,0);
+    }
+    if (Json.Len(value)!=1) { return NamedLeaseFailure("invalid_reply",true); }
+    if (code=="released"&&operation=="release") { return NamedLeaseState(code,true,requestedFence,0,0); }
+    if ((code=="missing"||code=="stale")&&operation!="acquire") { return NamedLeaseState(code,false,"",0,0); }
+    if (code=="would_shorten"&&operation=="renew") { return NamedLeaseState(code,false,"",0,0); }
+    if (code=="counter_exhausted"&&operation=="acquire") { return NamedLeaseFailure(code,false); }
+    if (code=="corrupt") { return NamedLeaseFailure(code,true); }
+    return NamedLeaseFailure("invalid_reply",true);
+}
+fn NamedLeaseScript() -> string {
+    return r#"
+local meta,active=KEYS[1],KEYS[2]
+local operation,owner,requested_fence,requested=ARGV[1],ARGV[2],ARGV[3],tonumber(ARGV[4])
+local maximum='18446744073709551615'
+local function number(n) return string.format('%.0f',n) end
+local function valid_fence(value,zero)
+  if not value or #value<1 or #value>20 or not string.match(value,'^%d+$') then return false end
+  if value=='0' then return zero end
+  if string.sub(value,1,1)=='0' or (#value==20 and value>maximum) then return false end
+  return true
+end
+local function increment(value)
+  local digits={} local carry=1
+  for i=#value,1,-1 do
+    local digit=string.byte(value,i)-48+carry
+    if digit==10 then digit=0 carry=1 else carry=0 end
+    table.insert(digits,1,string.char(48+digit))
+  end
+  if carry==1 then table.insert(digits,1,'1') end
+  return table.concat(digits)
+end
+local time=redis.call('TIME')
+local now=tonumber(time[1])*1000+math.floor(tonumber(time[2])/1000)
+if now<0 or now>4503599540970495 then return {'corrupt'} end
+local counter=redis.call('HGET',meta,'fence')
+local lease=redis.call('GET',active)
+if not counter then
+  if redis.call('EXISTS',meta,active)~=0 then return {'corrupt'} end
+  if operation~='acquire' then return {'missing'} end
+  counter='0'
+else
+  if not valid_fence(counter,true) or redis.call('HGET',meta,'version')~='1' or redis.call('HLEN',meta)~=2 or redis.call('PTTL',meta)~=-1 then return {'corrupt'} end
+end
+local lease_owner,lease_fence,remaining,expires
+if lease then
+  lease_owner,lease_fence=string.match(lease,'^([0-9a-f]+):(%d+)$')
+  expires=redis.call('PEXPIRETIME',active)
+  remaining=expires-now
+  if not lease_owner or #lease_owner~=64 or not valid_fence(lease_fence,false) or lease_fence~=counter or remaining<1 or remaining>86400000 then return {'corrupt'} end
+end
+if operation=='acquire' then
+  if lease then return {'busy',number(remaining)} end
+  if counter==maximum then return {'counter_exhausted'} end
+  local next=increment(counter)
+  if not valid_fence(next,false) then return {'corrupt'} end
+  local deadline=now+requested
+  -- Monotonic counter is written before lease. If later SET fails, a fence
+  -- may be skipped but cannot be reused by a replacement owner.
+  redis.call('HSET',meta,'fence',next,'version','1')
+  local created=redis.call('SET',active,owner..':'..next,'NX','PXAT',deadline)
+  if not created then return {'corrupt'} end
+  return {'acquired',next,number(requested),number(deadline)}
+end
+if not lease then return {'missing'} end
+if lease_owner~=owner or lease_fence~=requested_fence then return {'stale'} end
+if operation=='release' then
+  if redis.call('DEL',active)~=1 then return {'corrupt'} end
+  return {'released'}
+end
+if operation=='renew' then
+  local deadline=now+requested
+  if deadline<expires then return {'would_shorten'} end
+  if redis.call('PEXPIREAT',active,deadline)~=1 then return {'corrupt'} end
+  return {'renewed',lease_fence,number(requested),number(deadline)}
+end
+return {'corrupt'}
 "#;
 }
 

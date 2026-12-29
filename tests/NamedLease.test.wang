@@ -1,0 +1,39 @@
+import "../src/Lib.wang" as Redis;
+
+@Test
+fn NamedLeasePrevalidationNoDispatch() {
+    const listener=Net.TcpListen("127.0.0.1:0"); const socket=Net.TcpConnect(Net.LocalAddr(listener)); const peer=Net.TcpAccept(listener); Net.SetTimeout(peer,1000);
+    const client=Redis.AdoptSocket(socket,1024,1000);
+    const owner="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    Assert(!client.AcquireNamedLease("bad space","subject",owner,1000,100).UnknownOutcome);
+    Assert(!client.AcquireNamedLease("fixture","",owner,1000,100).Ok);
+    Assert(!client.AcquireNamedLease("fixture","subject",owner.ToUpper(),1000,100).Ok);
+    Assert(!client.AcquireNamedLease("fixture","subject",owner,86400001,100).Ok);
+    Assert(!client.RenewNamedLease("fixture","subject",owner,"18446744073709551616",1000,100).Ok);
+    Assert(!client.ReleaseNamedLease("fixture","subject",owner,"01",100).Ok);
+    Assert(!client.ReleaseNamedLease("fixture","subject",owner,"0",100).Ok);
+    Assert(!client.ReleaseNamedLease("fixture","subject",owner,"1",0).Ok);
+    client.Close(); AssertEq(Net.TcpRecv(peer,1024),""); Net.Close(peer); Net.Close(listener);
+}
+
+@Test
+fn NamedLeaseExactFenceAndNoReplay() {
+    const owner="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    for mode in 0..7 {
+        const listener=Net.TcpListen("127.0.0.1:0"); const socket=Net.TcpConnect(Net.LocalAddr(listener)); const peer=Net.TcpAccept(listener); Net.SetTimeout(peer,1000);
+        const client=Redis.AdoptSocket(socket,1024,1000);
+        if (mode==0) { Net.TcpSend(peer,"*4\r\n$8\r\nacquired\r\n$20\r\n18446744073709551615\r\n$4\r\n1000\r\n$4\r\n2000\r\n"); }
+        if (mode==1) { Net.TcpSend(peer,"*2\r\n$4\r\nbusy\r\n$3\r\n500\r\n"); }
+        if (mode==2) { Net.TcpSend(peer,"*1\r\n$17\r\ncounter_exhausted\r\n"); }
+        if (mode==3) { Net.TcpSend(peer,"*4\r\n$8\r\nacquired\r\n$20\r\n18446744073709551616\r\n$4\r\n1000\r\n$4\r\n2000\r\n"); }
+        if (mode==4) { Net.TcpSend(peer,"*4\r\n$8\r\nacquired\r\n$1\r\n1\r\n$4\r\n1001\r\n$4\r\n2000\r\n"); }
+        if (mode==5) { Net.TcpSend(peer,"-ERR private-synthetic-marker\r\n"); }
+        const result=client.AcquireNamedLease("fixture","subject",owner,1000,40);
+        if (mode==0) { Assert(result.Ok&&result.Applied); AssertEq(result.Fence,"18446744073709551615"); AssertEq(result.RemainingMs,1000); AssertEq(result.ExpiresAtMs,2000); }
+        else if (mode==1) { Assert(result.Ok&&!result.Applied); AssertEq(result.Code,"busy"); AssertEq(result.Fence,""); AssertEq(result.RemainingMs,500); }
+        else if (mode==2) { Assert(!result.Ok&&!result.Applied&&!result.UnknownOutcome); AssertEq(result.Code,"counter_exhausted"); }
+        else { Assert(!result.Ok&&!result.Applied&&result.UnknownOutcome); if (mode==5) { AssertEq(result.Code,"redis_error"); } if (mode==6) { AssertEq(result.Code,"timeout"); } const closed=client.AcquireNamedLease("fixture","subject",owner,1000,40); AssertEq(closed.Code,"connection_closed"); Assert(!closed.UnknownOutcome); }
+        client.Close(); var wire=""; while (true) { const part=Net.TcpRecv(peer,4096); if (part=="") { break; } wire+=part; }
+        Assert(!wire.Contains(owner)); Assert(wire.Contains(Crypto.Sha256Hex(owner))); Assert(wire.Contains("fixture:lease:"+Crypto.Sha256("7:fixturesubject")+":meta")); AssertEq(wire.Split("\r\n$4\r\nEVAL\r\n").Len(),2); Net.Close(peer); Net.Close(listener);
+    }
+}

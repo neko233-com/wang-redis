@@ -116,3 +116,5 @@ subscribed；全部退订最后 `unsubscribed` 关闭。重复控制、非法子
 `TrustedRedisWireFactory.Open` 返回全新独立所有权 wire，根引擎只借用工厂完成 admission，并在同一绝对截止时间内固定 AUTH；该调用者提供 wire 的嵌入边界不证明 TLS/远端身份。复用原有界 pipeline/transaction/固定 job/session/quota/lease/idempotency/Streams/二进制 publish 及 RESP 解析，未增加任意脚本接口。wire-backed owner 拒绝旧 raw TryCommand，显式本地明文与独立订阅/取消保持。未知关闭、不隐式重试/重连。严格 ownership，新增 mock1/1及33个直接相关旧测试 VM/native stock0各通过，根不宣称 verified TLS。
 
 wire-backed pipeline/transaction 保留顺序和已知 server-error 区分，顶层服务端错误正文固定 redacted `server_error`；明确本地兼容解析器保留历史文本语义。不记录凭证或业务数据。新增 mock、原解析/pipeline14项各 VM/native 定向通过。
+
+可选 [verified TLS 子包](tls/README.md) 官方 stock0 raw TLS/no-ALPN，独立信任且 AUTH 前必须完成验证，私有有界操作所有者；明文/订阅兼容独立，无降级重放。源码严格/交叉链接/私有拒绝预检通过，冷安装实际 TLS 运行待验收。

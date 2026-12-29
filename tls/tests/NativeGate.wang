@@ -1,0 +1,35 @@
+import adapter;
+import fs;
+fn main(){
+    const args=Os.Args();AssertEq(args.Len(),3);const mode=args[0];const dial=args[1];const ca=Crypto.HexDecodeBytes(fs.read_bytes(args[2]));
+    var name="localhost";if(mode=="wrong_name"){name="wrong.fixture";}
+    var password="synthetic-fixture-secret";if(mode=="wrong_auth"){password="wrong";}
+    const client=adapter.ConnectVerified(dial,name,ca,"fixture",password,1200,1048576);
+    if(mode=="wrong_ca"||mode=="wrong_name"||mode=="wrong_auth"){
+        Assert(!client.Connected());Assert(client.Error()!="");Assert(!client.Error().Contains("secret"));
+        const ops:List<[string]> = List.New();ops.Push(["PING"]);const r=client.TryPipeline(ops,1000);Assert(!r.Ok&&!r.UnknownOutcome);
+        client.Close();Io.Println("PASS "+mode);return;
+    }
+    Assert(client.Connected());
+    if(mode=="actual"){
+        const empty:List<[string]> = List.New();empty.Push(["EVAL","return 1","0"]);const denied=client.TryPipeline(empty,1000);Assert(!denied.Ok&&!denied.UnknownOutcome&&client.Connected());
+        const commands:List<[string]> = List.New();commands.Push(["PING"]);commands.Push(["SET","fixture:text","中"]);commands.Push(["GET","fixture:text"]);commands.Push(["GET","fixture:missing"]);
+        const result=client.TryPipeline(commands,1200);Assert(result.Ok&&!result.UnknownOutcome);AssertEq(result.Replies.Len(),4);AssertEq(Json.AsString(result.Replies.Get(0).Value),"PONG");AssertEq(Json.AsString(result.Replies.Get(2).Value),"中");AssertEq(Json.Type(result.Replies.Get(3).Value),"null");
+        const tx:List<[string]> = List.New();tx.Push(["SET","fixture:counter","1"]);tx.Push(["INCR","fixture:counter"]);tx.Push(["GET","fixture:counter"]);
+        const committed=client.TryTransaction(tx,1200);Assert(committed.Ok&&committed.Committed&&!committed.UnknownOutcome);AssertEq(committed.Replies.Len(),3);AssertEq(Json.AsI64(committed.Replies.Get(1).Value),2);AssertEq(Json.AsString(committed.Replies.Get(2).Value),"2");
+        const raw=Crypto.HexDecodeBytes("00ff807f4100fe");
+        const group=client.CreateStreamGroup("fixture:stock","events","workers",true,1200);Assert(group.Ok);
+        const add=client.AddStreamBinary("fixture:stock","events",raw,1200);Assert(add.Ok);
+        const read=client.ReadStreamGroup("fixture:stock","events","workers","consumer",1,0,1200);Assert(read.Ok);AssertEq(read.Messages.Len(),1);AssertEq(read.Messages.Get(0).Id,add.Id);AssertEq(Crypto.HexEncode(read.Messages.Get(0).Payload),"00ff807f4100fe");
+        const ack=client.AckStream("fixture:stock","events","workers",[add.Id],1200);Assert(ack.Ok);AssertEq(ack.Count,1);
+        const publish=client.PublishBytesBounded("fixture:channel",raw,1200);Assert(publish.Ok);AssertEq(publish.Subscribers,0);
+        const outside:List<[string]> = List.New();outside.Push(["GET","outside:private"]);const deny=client.TryPipeline(outside,1200);Assert(deny.Ok&&!deny.UnknownOutcome&&client.Connected());Assert(deny.Replies.Get(0).ServerError);AssertEq(deny.Replies.Get(0).Error,"server_error");
+        const deniedStream=client.AddStreamBinary("outside","events",raw,1200);Assert(!deniedStream.Ok&&deniedStream.UnknownOutcome&&!client.Connected());
+    }else if(mode=="before_exec"||mode=="after_exec"){
+        const ops:List<[string]> = List.New();ops.Push(["SET","fixture:x","y"]);const r=client.TryTransaction(ops,1000);Assert(!r.Ok&&!r.Committed&&r.Replies.Len()==0);AssertEq(r.UnknownOutcome,mode=="after_exec");Assert(!client.Connected());
+    }else{
+        const ops:List<[string]> = List.New();ops.Push(["PING"]);const r=client.TryPipeline(ops,1000);Assert(!r.Ok&&r.UnknownOutcome&&!client.Connected());AssertEq(r.Replies.Len(),0);
+    }
+    const again:List<[string]> = List.New();again.Push(["PING"]);const closed=client.TryPipeline(again,1000);Assert(!closed.Ok&&!closed.UnknownOutcome);
+    client.Close();client.Close();Io.Println("PASS "+mode);
+}

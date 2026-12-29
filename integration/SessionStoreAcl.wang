@@ -1,0 +1,45 @@
+import "../src/Lib.wang" as Redis;
+fn RotateWorker(endpoint:string,password:string,packed:string,results:Channel<string>) {
+    const args=packed.Split("|"); AssertEq(args.Len(),3);
+    const opened=Redis.ConnectLocalAuthenticated(endpoint,"fixture",password,1000,32768);
+    if (!opened.Ok) { results.Send("auth_failed"); return; }
+    const client=opened.Client; const result=client.RotateSession(args[0],args[1],args[2],3000,1000);
+    results.Send(result.Code); client.Close();
+}
+fn main() {
+    const args=Os.Args(); AssertEq(args.Len(),7);
+    const endpoint=args[0]; const password=args[1]; const ns=args[2]; const old=args[3]; const nextA=args[4]; const nextB=args[5]; const expiring=args[6];
+    const wrong=Redis.ConnectLocalAuthenticated(endpoint,"fixture",password+"wrong",1000,32768); Assert(!wrong.Ok);
+    const opened=Redis.ConnectLocalAuthenticated(endpoint,"fixture",password,1000,32768); Assert(opened.Ok);
+    const client=opened.Client;
+    const created=client.CreateSession(ns,old,"玩家会话",2000,1000); Assert(created.Ok&&created.Found); AssertEq(created.Payload,"");
+    AssertEq(client.CreateSession(ns,old,"replace",6000,1000).Code,"conflict");
+    const read=client.ReadSession(ns,old,1000); Assert(read.Ok&&read.Found); AssertEq(read.Payload,"玩家会话"); Assert(read.TtlMs<=2000);
+    // Competing rotations of one old session: exactly one wins, neither can
+    // extend the original expiry despite requesting a longer maximum.
+    const result:Channel<string> = Channel.Create(2);
+    wang func RotateWorker(endpoint,password,ns+"|"+old+"|"+nextA,result);
+    wang func RotateWorker(endpoint,password,ns+"|"+old+"|"+nextB,result);
+    const a=result.Receive(); const b=result.Receive(); Assert((a=="rotated"&&b=="missing")||(b=="rotated"&&a=="missing"));
+    Assert(!client.ReadSession(ns,old,1000).Found);
+    const ar=client.ReadSession(ns,nextA,1000); const br=client.ReadSession(ns,nextB,1000);
+    Assert((ar.Found&&!br.Found)||(br.Found&&!ar.Found));
+    var winner=nextA; if (!ar.Found) { winner=nextB; AssertEq(br.Payload,"玩家会话"); Assert(br.TtlMs<=read.TtlMs); } else { AssertEq(ar.Payload,"玩家会话"); Assert(ar.TtlMs<=read.TtlMs); }
+    AssertEq(client.RevokeSession(ns,winner,1000).Code,"revoked"); AssertEq(client.RevokeSession(ns,winner,1000).Code,"missing");
+    Assert(client.CreateSession(ns,expiring,"",50,1000).Ok); Time.SleepMs(100); Assert(!client.ReadSession(ns,expiring,1000).Found);
+    // Use fresh random tokens (supplied by fixture) previously revoked, only
+    // test-local reuse. Runtime ACL denies SET after DEL in rotation: fail
+    // closed, old and new both absent after the unknown mutation attempt.
+    Assert(client.CreateSession(ns,old,"p",5000,1000).Ok);
+    const restricted=Redis.ConnectLocalAuthenticated(endpoint,"restricted",password,1000,32768); Assert(restricted.Ok);
+    const denied=restricted.Client.RotateSession(ns,old,expiring,1000,1000); Assert(!denied.Ok&&denied.UnknownOutcome); AssertEq(denied.Code,"redis_error");
+    Assert(!restricted.Client.ReadSession(ns,old,1000).Ok); Assert(!client.ReadSession(ns,old,1000).Found); Assert(!client.ReadSession(ns,expiring,1000).Found);
+    // Non-expiring externally injected key is corruption, never auth success.
+    Assert(client.Set(ns+":session:"+Crypto.Sha256Hex(old),"corrupt"));
+    const corrupt=client.ReadSession(ns,old,1000); Assert(!corrupt.Ok&&corrupt.UnknownOutcome&&!corrupt.Found); AssertEq(corrupt.Code,"corrupt");
+    AssertEq(client.ReadSession(ns,old,1000).Code,"connection_closed"); client.Close(); restricted.Client.Close();
+    const fresh=Redis.ConnectLocalAuthenticated(endpoint,"fixture",password,1000,32768); Assert(fresh.Ok);
+    AssertEq(fresh.Client.RevokeSession(ns,old,1000).Code,"revoked");
+    const outside=fresh.Client.CreateSession("outside",old,"p",1000,1000); Assert(!outside.Ok&&outside.UnknownOutcome); AssertEq(outside.Code,"redis_error"); fresh.Client.Close();
+    Io.Println("Opaque sessions ACL expiry, one-winner rotation, revoke and fail-closed partial error verified");
+}

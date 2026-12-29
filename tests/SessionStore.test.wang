@@ -1,0 +1,35 @@
+import "../src/Lib.wang" as Redis;
+
+@Test
+fn SessionValidationNeverDispatches() {
+    const listener=Net.TcpListen("127.0.0.1:0"); const socket=Net.TcpConnect(Net.LocalAddr(listener)); const peer=Net.TcpAccept(listener); Net.SetTimeout(peer,1000);
+    const client=Redis.AdoptSocket(socket,32768,1000);
+    const token="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    Assert(!client.CreateSession("unsafe space",token,"x",1000,100).UnknownOutcome);
+    Assert(!client.CreateSession("fixture",token,"x",0,100).Ok);
+    Assert(!client.ReadSession("fixture","not-token",100).Ok);
+    Assert(!client.ReadSession("fixture",token.ToUpper(),100).Ok);
+    Assert(!client.RotateSession("fixture",token,token,1000,100).Ok);
+    Assert(!client.RevokeSession("fixture",token,60001).Ok);
+    client.Close(); AssertEq(Net.TcpRecv(peer,1024),""); Net.Close(peer); Net.Close(listener);
+}
+
+@Test
+fn SessionRawBearerNeverOnWireAndReplyStrict() {
+    const token="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    for mode in 0..5 {
+        const listener=Net.TcpListen("127.0.0.1:0"); const socket=Net.TcpConnect(Net.LocalAddr(listener)); const peer=Net.TcpAccept(listener); Net.SetTimeout(peer,1000);
+        const client=Redis.AdoptSocket(socket,32768,1000);
+        if (mode==0) { Net.TcpSend(peer,"*3\r\n$5\r\nfound\r\n$0\r\n\r\n$3\r\n100\r\n"); }
+        if (mode==1) { Net.TcpSend(peer,"*3\r\n$5\r\nfound\r\n$1\r\nx\r\n$3\r\n010\r\n"); }
+        if (mode==2) { Net.TcpSend(peer,"*3\r\n$7\r\nrotated\r\n$0\r\n\r\n$3\r\n100\r\n"); }
+        if (mode==3) { Net.TcpSend(peer,"-ERR hidden-synthetic-marker\r\n"); }
+        // Last peer sends no response and tests whole dispatch deadline.
+        const result=client.ReadSession("fixture",token,40);
+        if (mode==0) { Assert(result.Ok&&result.Found&&!result.UnknownOutcome); AssertEq(result.Payload,""); AssertEq(result.TtlMs,100); }
+        else { Assert(!result.Ok&&!result.Found&&result.UnknownOutcome); AssertEq(result.Payload,""); if (mode==3) { AssertEq(result.Code,"redis_error"); } if (mode==4) { AssertEq(result.Code,"timeout"); } const closed=client.ReadSession("fixture",token,40); AssertEq(closed.Code,"connection_closed"); Assert(!closed.UnknownOutcome); }
+        client.Close(); var wire=""; while (true) { const part=Net.TcpRecv(peer,4096); if (part=="") { break; } wire+=part; }
+        Assert(!wire.Contains(token)); Assert(wire.Contains("fixture:session:"+Crypto.Sha256Hex(token))); AssertEq(wire.Split("\r\n$4\r\nEVAL\r\n").Len(),2);
+        Net.Close(peer); Net.Close(listener);
+    }
+}

@@ -116,7 +116,7 @@ pub class RedisClient {
     // partial writes; never disclose server text and never replay automatically.
     pub fn TryJobOperation(namespace:string,capacity:int32,maxAttempts:int32,operation:string,id:string,data:string,delay:int64,token:string,timeoutMs:int32) -> JobScriptResult {
         if (self.closed) { return JobScriptFailure("connection_closed",false); }
-        if (!JobIdentifier(namespace,96)||capacity<1||capacity>4096||maxAttempts<1||maxAttempts>1000||timeoutMs<1||timeoutMs>60000||!ValidJobOperation(operation,id,data,delay,token)) { return JobScriptFailure("invalid_job_operation",false); }
+        if (!ScopedIdentifier(namespace,96)||capacity<1||capacity>4096||maxAttempts<1||maxAttempts>1000||timeoutMs<1||timeoutMs>60000||!ValidJobOperation(operation,id,data,delay,token)) { return JobScriptFailure("invalid_job_operation",false); }
         const wire=RespEncode(["EVAL",JobScript(),"7",namespace+":meta",namespace+":payload",namespace+":state",namespace+":attempt",namespace+":token",namespace+":ready",namespace+":lease",operation,ToString(capacity),ToString(maxAttempts),id,data,ToString(delay),token]).AsBytes();
         if (wire.Len()>65536) { return JobScriptFailure("request_limit",false); }
         const deadline=Time.NowUs()+(timeoutMs as int64)*1000;
@@ -127,6 +127,40 @@ pub class RedisClient {
         if (!reply.Ok) { const error=TransportError(deadline,"redis_error"); self.Close(); return JobScriptFailure(error,true); }
         Net.TcpSetNonblocking(self.handle,false);
         return new JobScriptResult { Ok:true, UnknownOutcome:false, Error:"", Value:reply.Value };
+    }
+
+    // Fixed opaque session storage. Raw bearer tokens are never sent to Redis.
+    pub fn CreateSession(namespace:string,token:string,payload:string,ttlMs:int64,timeoutMs:int32) -> SessionResult {
+        return self.SessionOperation("create",namespace,token,"",payload,ttlMs,timeoutMs);
+    }
+    pub fn ReadSession(namespace:string,token:string,timeoutMs:int32) -> SessionResult {
+        return self.SessionOperation("read",namespace,token,"","",0,timeoutMs);
+    }
+    pub fn RevokeSession(namespace:string,token:string,timeoutMs:int32) -> SessionResult {
+        return self.SessionOperation("revoke",namespace,token,"","",0,timeoutMs);
+    }
+    pub fn RotateSession(namespace:string,oldToken:string,newToken:string,maximumTtlMs:int64,timeoutMs:int32) -> SessionResult {
+        return self.SessionOperation("rotate",namespace,oldToken,newToken,"",maximumTtlMs,timeoutMs);
+    }
+    fn SessionOperation(operation:string,namespace:string,token:string,newToken:string,payload:string,ttlMs:int64,timeoutMs:int32) -> SessionResult {
+        if (self.closed) { return SessionFailure("connection_closed",false); }
+        if (!ScopedIdentifier(namespace,96)||!SessionToken(token)||timeoutMs<1||timeoutMs>60000) { return SessionFailure("invalid_session",false); }
+        if (operation=="create" && (payload.AsBytes().Len()>16384||!utf8.valid(payload.AsBytes())||ttlMs<1||ttlMs>604800000)) { return SessionFailure("invalid_session",false); }
+        if (operation=="rotate" && (!SessionToken(newToken)||newToken==token||ttlMs<1||ttlMs>604800000)) { return SessionFailure("invalid_session",false); }
+        const key=namespace+":session:"+Crypto.Sha256Hex(token);
+        var args:[string]=["EVAL",SessionScript(),"1",key,operation,payload,ToString(ttlMs)];
+        if (operation=="rotate") { args=["EVAL",SessionScript(),"2",key,namespace+":session:"+Crypto.Sha256Hex(newToken),operation,"",ToString(ttlMs)]; }
+        const wire=RespEncode(args).AsBytes();
+        if (wire.Len()>32768) { return SessionFailure("request_limit",false); }
+        const deadline=Time.NowUs()+(timeoutMs as int64)*1000;
+        Net.TcpSetNonblocking(self.handle,true);
+        if (!SendBounded(self.handle,wire,deadline)) { const code=TransportError(deadline,"redis_error"); self.Close(); return SessionFailure(code,true); }
+        const reader=new Reader { Socket:self.handle, OnSocket:true, Source:Bytes.New(0), Position:0, Remaining:Math.Imin(self.limit,32768) as int32, Nodes:8, DeadlineUs:deadline, Poll:SocketPoll(self.handle), One:Bytes.New(1) };
+        const reply=reader.ParseReply(0);
+        if (!reply.Ok) { const code=TransportError(deadline,"redis_error"); self.Close(); return SessionFailure(code,true); }
+        const result=ParseSessionReply(operation,reply.Value,ttlMs);
+        if (result.UnknownOutcome) { self.Close(); return result; }
+        Net.TcpSetNonblocking(self.handle,false); return result;
     }
 
     pub fn Command(args: [string]) -> json {
@@ -383,7 +417,7 @@ fn SendBounded(socket:int64,data:bytes,deadline:int64) -> bool {
 }
 
 // Fixed jobs capability only; no user-provided script or arbitrary key list.
-fn JobIdentifier(value:string,maximum:int32) -> bool {
+fn ScopedIdentifier(value:string,maximum:int32) -> bool {
     const data=value.AsBytes(); if (data.Len()<1 || data.Len()>maximum) { return false; }
     for i in 0..data.Len() { const c=data[i]; if (!((c>=48&&c<=57)||(c>=65&&c<=90)||(c>=97&&c<=122)||c==45||c==95||c==58)) { return false; } }
     return true;
@@ -396,7 +430,7 @@ fn JobToken(value:string) -> bool {
 }
 fn ValidJobOperation(operation:string,id:string,data:string,delay:int64,token:string) -> bool {
     if (operation=="claim") { return id=="" && data=="" && token=="" && delay>=1 && delay<=86400000; }
-    if (!JobIdentifier(id,128)) { return false; }
+    if (!ScopedIdentifier(id,128)) { return false; }
     if (operation=="enqueue") { return token=="" && data.AsBytes().Len()<=16384 && utf8.valid(data.AsBytes()) && delay>=0 && delay<=604800000; }
     if (data!="") { return false; }
     if (operation=="forget") { return token=="" && delay==0; }
@@ -548,6 +582,69 @@ if operation=='forget' then
   return {'ok'}
 end
 return {'invalid_operation'}
+"#;
+}
+
+
+pub class SessionResult { Ok:bool; Found:bool; UnknownOutcome:bool; Code:string; Payload:string; TtlMs:int64; }
+fn SessionFailure(code:string,unknown:bool) -> SessionResult {
+    return new SessionResult { Ok:false, Found:false, UnknownOutcome:unknown, Code:code, Payload:"", TtlMs:0 };
+}
+fn SessionToken(token:string) -> bool {
+    const raw=token.AsBytes(); if (raw.Len()!=64) { return false; }
+    for i in 0..64 { const c=raw[i]; if (!((c>=48&&c<=57)||(c>=97&&c<=102))) { return false; } }
+    return true;
+}
+fn SessionState(code:string,found:bool,payload:string,ttl:int64) -> SessionResult {
+    return new SessionResult { Ok:true, Found:found, UnknownOutcome:false, Code:code, Payload:payload, TtlMs:ttl };
+}
+fn ParseSessionReply(operation:string,value:json,requestedTtl:int64) -> SessionResult {
+    if (Json.Type(value)!="array"||Json.Len(value)<1||Json.Type(Json.Get(value,"[0]"))!="string") { return SessionFailure("invalid_reply",true); }
+    const code=Json.AsString(Json.Get(value,"[0]"));
+    if (code=="found"||code=="rotated"||code=="created") {
+        if ((code=="found"&&operation!="read")||(code=="rotated"&&operation!="rotate")||(code=="created"&&operation!="create")||Json.Len(value)!=3||Json.Type(Json.Get(value,"[1]"))!="string"||Json.Type(Json.Get(value,"[2]"))!="string") { return SessionFailure("invalid_reply",true); }
+        const payload=Json.AsString(Json.Get(value,"[1]")); const text=Json.AsString(Json.Get(value,"[2]")); const ttl=ReadNumber(text);
+        if (!ttl.Ok||ttl.Value<1||ttl.Value>604800000||text!=ToString(ttl.Value)||payload.AsBytes().Len()>16384||((code=="created"||code=="rotated")&&(payload!=""||ttl.Value>requestedTtl))) { return SessionFailure("invalid_reply",true); }
+        return SessionState(code,true,payload,ttl.Value);
+    }
+    if (Json.Len(value)!=1) { return SessionFailure("invalid_reply",true); }
+    if (code=="missing"&&operation!="create") { return SessionState(code,false,"",0); }
+    if (code=="revoked"&&operation=="revoke") { return SessionState(code,false,"",0); }
+    if (code=="conflict"&&(operation=="create"||operation=="rotate")) { return SessionFailure(code,false); }
+    if (code=="corrupt") { return SessionFailure(code,true); }
+    return SessionFailure("invalid_reply",true);
+}
+fn SessionScript() -> string {
+    return r#"
+local old,new=KEYS[1],KEYS[2]
+local operation,data,requested=ARGV[1],ARGV[2],tonumber(ARGV[3])
+local function number(n) return string.format('%.0f',n) end
+if operation=='create' then
+  local created=redis.call('SET',old,data,'NX','PX',requested)
+  if not created then return {'conflict'} end
+  return {'created','',number(requested)}
+end
+if operation=='revoke' then
+  if redis.call('DEL',old)==0 then return {'missing'} end
+  return {'revoked'}
+end
+local payload=redis.call('GET',old)
+if not payload then return {'missing'} end
+local ttl=redis.call('PTTL',old)
+if ttl==-2 or ttl==0 then return {'missing'} end
+if ttl<1 or ttl>604800000 or #payload>16384 then return {'corrupt'} end
+if operation=='read' then return {'found',payload,number(ttl)} end
+if operation=='rotate' then
+  if redis.call('EXISTS',new)~=0 then return {'conflict'} end
+  local next_ttl=math.min(ttl,requested)
+  -- Invalidate first: if creation raises a runtime error, the old bearer
+  -- must not remain valid while the new state is uncertain.
+  redis.call('DEL',old)
+  local created=redis.call('SET',new,payload,'NX','PX',next_ttl)
+  if not created then return {'corrupt'} end
+  return {'rotated','',number(next_ttl)}
+end
+return {'corrupt'}
 "#;
 }
 

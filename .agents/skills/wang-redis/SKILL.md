@@ -9,15 +9,15 @@ description: "Use bounded RESP2 local auth, Redis pipelines, checked transaction
 Use the exact package API, not a guessed standard-library equivalent.
 
 - Package: `wang-redis`, manifest version `0.1.0`, entry `src/lib.wang`.
-- Source revision: `82ac63e6b2a1ca1b827b17972e5b610b76a5d67e` (reviewed source, not a release tag).
-- Catalog source evidence: `82ac63e6b2a1ca1b827b17972e5b610b76a5d67e` (historical proof may differ from the source revision).
+- Source revision: `46d4d137651ef24f1287c3c965de9097fb376fca` (reviewed source, not a release tag).
+- Catalog source evidence: `46d4d137651ef24f1287c3c965de9097fb376fca` (historical proof may differ from the source revision).
 - Declared dependency aliases: none. Preserve a checked lock and the configured shared cache.
 - Read `wang.toml`, `src/lib.wang`, and `README.md` before implementing a consumer; exact signatures and limitations live there. Relative imports are case-sensitive.
 - For a new consumer, the named-ref descriptor is `redis = { git = "https://github.com/neko233-com/wang-redis", branch = "main" }` under `[dependencies]`. Verify the resolved commit against the source you reviewed and retain its exact lock. Import with `import redis;`. Do not silently update an existing lock.
 
 ## Choose the API
 
-`Connect`, `TryCommand`, `TryPipeline`, `AcquireLease`, `ClaimOnce`, `Close`, `ConnectLocalAuthenticated`, `TryTransaction`, `ConnectLocalSubscribed`, `Receive`, `ReceiveWithCancellation`, `BeginUnsubscribe`, `PublishBytesBounded`, `ConnectLocalSubscribedMany`, `BeginUnsubscribeChannels`, `ActiveCount`, `IsSubscribed`, `TryJobOperation`, `CreateSession`, `ReadSession`, `RevokeSession`, `RotateSession`, `ConsumeFixedWindowQuota`
+`Connect`, `TryCommand`, `TryPipeline`, `AcquireLease`, `ClaimOnce`, `Close`, `ConnectLocalAuthenticated`, `TryTransaction`, `ConnectLocalSubscribed`, `Receive`, `ReceiveWithCancellation`, `BeginUnsubscribe`, `PublishBytesBounded`, `ConnectLocalSubscribedMany`, `BeginUnsubscribeChannels`, `ActiveCount`, `IsSubscribed`, `TryJobOperation`, `CreateSession`, `ReadSession`, `RevokeSession`, `RotateSession`, `ConsumeFixedWindowQuota`, `AcquireNamedLease`, `RenewNamedLease`, `ReleaseNamedLease`
 
 - Use one RedisClient owner per socket. TryPipeline prevalidates its allowlisted single-response commands and returns ordered replies including server errors.
 - Check UnknownOutcome before recovery; return/close the connection on transport failure. Use fixed synthetic keys for disposable tests.
@@ -28,6 +28,7 @@ Use the exact package API, not a guessed standard-library equivalent.
 - TryJobOperation is the fixed bounded queue transport used by wang-jobs/redis; prefer that typed wrapper. Exactly seven namespace keys and six operations; no arbitrary script. Unknown after dispatch closes and is never replayed. Use integration/RunJobScriptAcl.sh only with its disposable Redis.
 - Opaque sessions require caller CSPRNG 32-byte lower-hex tokens; SHA256 decoded digest only on Redis keys. Bounded create/read/revoke/rotate; verify read Ok+Found+Code=found before applying external auth policy. Rotation invalidates old first, preserves remaining TTL, uncertain closes, never replay. Use integration/RunSessionStoreAcl.sh only disposable local ACL Redis.
 - ConsumeFixedWindowQuota uses Redis7+ server TIME and exact absolute window expiry, bounded integer cost, fixed scoped digest key. Check Ok and Allowed, use denied RetryAfterMs, fail closed on policy mismatch/unknown, never replay or touch reserved keys. Run integration/RunFixedWindowQuotaAcl.sh only disposable local Redis.
+- Prefer bounded named lease over legacy AcquireLease raw-key family: caller CSPRNG32B lower-hex owner digest only, derived reserved scope, exact uint64 decimal fence string (length then lex compare, never int64/float), renew/release require owner+fence, nonshortening expiry and explicit exhaustion. Unknown closes/no replay, enforce fencing downstream. Run integration/RunNamedLeaseAcl.sh only disposable local ACL Redis.
 
 ## Boundaries
 
@@ -36,9 +37,10 @@ Use the exact package API, not a guessed standard-library equivalent.
 - Subscription is non-durable, no replay or automatic reconnect; slow reader, malformed/oversized/partial frame and token cancellation fail closed. 1–64 exact channels with partial unsubscribe, no pattern/RESP3/TLS or same-owner re-subscribe.
 - Session storage is not authentication/cookie/CSRF policy, no token entropy generation, remote TLS or cluster/failover guarantee. Never expose raw bearer or payload secrets.
 - Fixed window permits boundary bursts, not smooth token bucket or cross-primary quota. Redis eviction/failover/clock/durability are deployment constraints.
+- Persistent counter must not be evicted/reset; single-primary scope, no quorum/exactly-once/failover/crash durability. Legacy raw-key lease does not provide bounded hashed owner/fence match.
 
 ## Local validation
 
-- Start with `wang check .`; run only the affected existing test group(s): `tests/BinaryPublish.test.wang`, `tests/FixedWindowQuota.test.wang`, `tests/JobScript.test.wang`, `tests/MultiSubscription.test.wang`, `tests/Redis.test.wang`, `tests/SessionStore.test.wang`, `tests/Subscription.test.wang`, `tests/Transaction.test.wang`.
+- Start with `wang check .`; run only the affected existing test group(s): `tests/BinaryPublish.test.wang`, `tests/FixedWindowQuota.test.wang`, `tests/JobScript.test.wang`, `tests/MultiSubscription.test.wang`, `tests/NamedLease.test.wang`, `tests/Redis.test.wang`, `tests/SessionStore.test.wang`, `tests/Subscription.test.wang`, `tests/Transaction.test.wang`.
 - Example from repo root: `wang test tests/BinaryPublish.test.wang --strict -j 1` and `wang test tests/BinaryPublish.test.wang --strict --native -j 1`. These are commands, not new verification receipts. Use only the changed test group during development; use explicit synthetic/local service fixtures and remove only owned scratch processes/files.
 - If the checked compiler or dependency rejects older syntax, migrate intentionally with tests; never disable ownership to hide a diagnostic. Do not claim TLS, live service, platform or production acceptance beyond actual evidence.

@@ -1,0 +1,39 @@
+import "../src/lib.wang" as redis;
+fn Exact(socket:int64,count:int32) -> string {
+    const data=Bytes.New(count); var used:int32=0;
+    while (used<count) { const n=Net.TryTcpRecvInto(socket,data,used,count-used); if (n<=0) { break; } used+=n; }
+    return data.Slice(0,used).AsString();
+}
+fn main() {
+    const args=Os.Args(); AssertEq(args.Len(),3);
+    const endpoint=args[0]; const user=args[1]; const pass=args[2]; const channel="fixture:events";
+    const wrong=redis.ConnectLocalSubscribed(endpoint,user,pass+"wrong",channel,1000,1024);
+    AssertEq(wrong.State,"closed"); AssertEq(wrong.Error,"authentication_failed");
+    const publisher=redis.ConnectLocalAuthenticated(endpoint,user,pass,1000,4096); Assert(publisher.Ok);
+    AssertEq(publisher.Client.Publish(channel,"not retained"),0);
+    const sub=redis.ConnectLocalSubscribed(endpoint,user,pass,channel,1000,1024); AssertEq(sub.State,"subscribed");
+    const idle=sub.Receive(30); Assert(idle.Ok && idle.Kind=="idle" && sub.State=="subscribed");
+    AssertEq(publisher.Client.Publish(channel,"英雄茶"),1);
+    const text=sub.Receive(1000); Assert(text.Ok && text.Kind=="message" && text.Utf8); AssertEq(text.Payload.AsString(),"英雄茶");
+    // Independent raw publisher to verify binary Redis bulk payload incl NUL.
+    const socket=Net.TryTcpOpen(endpoint,1000); Assert(socket>0); Net.SetTimeout(socket,1000);
+    Net.TcpSend(socket,redis.RespEncode(["AUTH",user,pass])); AssertEq(Exact(socket,5),"+OK\r\n");
+    const command="*3\r\n$7\r\nPUBLISH\r\n$"+ToString(channel.Len())+"\r\n"+channel+"\r\n$3\r\n";
+    Net.TcpSendHex(socket,Crypto.HexEncode(command)+"00ff78"+"0d0a"); AssertEq(Exact(socket,4),":1\r\n"); Net.Close(socket);
+    const binary=sub.Receive(1000); Assert(binary.Ok && binary.Kind=="message" && !binary.Utf8); AssertEq(Crypto.HexEncode(binary.Payload),"00ff78");
+    AssertEq(publisher.Client.Publish(channel,""),1); const empty=sub.Receive(1000); Assert(empty.Ok && empty.Kind=="message" && empty.Utf8 && empty.Payload.Len()==0);
+    AssertEq(publisher.Client.Publish(channel,"before ack"),1); Assert(sub.BeginUnsubscribe(1000).Ok);
+    const queued=sub.Receive(1000); Assert(queued.Ok && queued.Kind=="message"); AssertEq(queued.Payload.AsString(),"before ack");
+    const ack=sub.Receive(1000); Assert(ack.Ok && ack.Kind=="unsubscribed" && sub.State=="closed");
+    AssertEq(publisher.Client.Publish(channel,"after close"),0);
+    const small=redis.ConnectLocalSubscribed(endpoint,user,pass,channel,1000,64); AssertEq(small.State,"subscribed");
+    AssertEq(publisher.Client.Publish(channel,"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"),1);
+    const over=small.Receive(1000); Assert(!over.Ok && small.State=="closed" && over.Payload.Len()==0);
+    const fresh=redis.ConnectLocalSubscribed(endpoint,user,pass,channel,1000,1024); AssertEq(fresh.State,"subscribed");
+    const noReplay=fresh.Receive(30); Assert(noReplay.Ok && noReplay.Kind=="idle");
+    AssertEq(publisher.Client.Publish(channel,"fresh"),1); AssertEq(fresh.Receive(1000).Payload.AsString(),"fresh");
+    const token=Cancel.WithTimeout(30);
+    const stopped=fresh.ReceiveWithCancellation(1000,token); Assert(!stopped.Ok && stopped.Error=="cancelled" && fresh.State=="closed");
+    fresh.Close(); fresh.Close(); publisher.Client.Close();
+    Io.Println("Redis actual ACL subscription binary, ordered ACK, cap and explicit reconnect passed");
+}

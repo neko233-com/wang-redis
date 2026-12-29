@@ -12,8 +12,8 @@ TryCommand 区分正常结果、服务端顶层错误和协议错误；正常 Re
 拒绝尾部数据和错误 CRLF。
 
 仅明文 TCP，AUTH 是明文命令，不具备 TLS 或凭据保护；不应对不可信网络
-发送凭据。二进制值、RESP3、Cluster、Sentinel、Pub/Sub 接收循环、
-连接池等待完成；事务、流水线见后续契约，普通数组嵌套错误项明确拒绝。底层 I/O 某些错误
+发送凭据。通用二进制命令值、RESP3、Cluster、Sentinel、多频道/模式订阅、
+连接池等待完成；独立单频道二进制订阅见下方；事务、流水线见后续契约，普通数组嵌套错误项明确拒绝。底层 I/O 某些错误
 仍可能 trap，超时不是绝对操作/连接截止时间。
 
 2026-12-28，Apple Silicon Wang 1.0.9 VM/native 定向测试各 9/9 通过，
@@ -50,3 +50,24 @@ VM 测试 host 不导入 shell env，测试将 Lease.test.wang 中 Port/Prefix
 `TryTransaction` 先一次性校验 1–64 条白名单命令，再检查 MULTI 的 `+OK`、各命令的 `+QUEUED`，最后才执行 EXEC。单次有界截止时间、1 MiB 请求和总回复结构限制。EXEC 前失败关闭且无事务写入，`UnknownOutcome=false`；尝试 EXEC 后遇到传输或报文错误，关闭、无部分结果且 `UnknownOutcome=true`，禁止自动重放。合法 EXEC 数组保持顺序及每条命令错误，`Committed=true` 不代表全部成功；Redis 运行时错误不回滚其他命令。调用方可事先 WATCH，null EXEC 数组为已知冲突而非不确定提交。
 
 真实本机 Redis 8.0.2 独占 ACL 随机端口服务，VM/native 各通过认证失败、重新显式连接、事务执行结果、运行时 WRONGTYPE 后其他命令成功、队列拒绝无写入及 WATCH 冲突。新增本地 TCP 模拟四类不确定结果用例（1 项）及原 14 项测试 VM/native 各通过；严格所有权通过。仅清理自己的临时服务、凭据和构建文件，不触碰已有 Redis。不代表远程 TLS、跨平台或生产集群验收。
+
+## 独立有界单频道订阅
+
+`ConnectLocalSubscribed` 单独占有 RESP2 socket，规范 127.0.0.1 本地
+ACL 认证、SUBSCRIBE 和 ACK 共用截止时间。频道 UTF-8 1–1024 字节，
+1–60000 ms，单帧 64 B–16 MiB。普通命令不能混用该连接。
+`Receive` 返回一条完整二进制 `Payload:bytes`，保留 NUL、空值及
+非 UTF-8 字节，`Utf8` 标识文本安全；未读任何帧字节才可能返回
+idle。部分帧超时、错误频道、畸形/超限/EOF 或非预期 ACK 关闭；
+`ReceiveWithCancellation` 20 ms 有界轮询 token，取消关闭，无部分数据。
+`BeginUnsubscribe` 后继续 Receive，先交付 ACK 前排队消息，
+等确切 count=0 ACK 才关闭；截止时间包含发送到 ACK，不能延长。
+无内部无限队列、重放或自动重连；慢读者可能被服务端断开。
+Redis Pub/Sub 非持久化，重新连接后业务自行同步权威状态。
+仅单频道，不支持模式、多频道、远程/TLS 或生产跨平台保证。
+
+真实独立本地 Redis 8.0.2 ACL（16 MiB，无持久化）Mac VM/native 均验证
+错误认证、idle 保持连接、UTF-8/二进制/空消息、ACK 前消息顺序、取消、
+超限关闭和显式重连无重放。10 个本地 TCP 场景定向 VM/native 通过，
+严格 ownership；相邻实际 AuthTransaction VM/native 通过。
+只清理自己启动的 Redis 进程、ACL 和临时目录，未改变用户服务。

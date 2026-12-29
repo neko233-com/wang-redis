@@ -216,25 +216,34 @@ fn AuthFailure(code:string) -> AuthConnection {
 }
 // Plaintext AUTH is deliberately restricted to an explicit numeric localhost
 // target; use secure transport for a remote Redis. Never echo credentials.
-pub fn ConnectLocalAuthenticated(address:string,username:string,password:string,timeoutMs:int32,limit:int32) -> AuthConnection {
-    if (timeoutMs<1 || timeoutMs>60000 || limit<1 || limit>16777216 || password.Len()<1 || password.AsBytes().Len()>4096 || username.AsBytes().Len()>256) { return AuthFailure("invalid_auth_limits"); }
-    if (!address.StartsWith("127.0.0.1:")) { return AuthFailure("local_endpoint_required"); }
+class AuthSocket { Ok:bool; Error:string; Socket:int64; DeadlineUs:int64; }
+fn AuthSocketFailure(code:string) -> AuthSocket {
+    return new AuthSocket { Ok:false, Error:code, Socket:-1, DeadlineUs:0 };
+}
+fn OpenLocalAuthenticatedSocket(address:string,username:string,password:string,timeoutMs:int32,limit:int32) -> AuthSocket {
+    if (timeoutMs<1 || timeoutMs>60000 || limit<1 || limit>16777216 || password.Len()<1 || password.AsBytes().Len()>4096 || username.AsBytes().Len()>256) { return AuthSocketFailure("invalid_auth_limits"); }
+    if (!address.StartsWith("127.0.0.1:")) { return AuthSocketFailure("local_endpoint_required"); }
     const text=address.Substr(10,address.Len()-10);
     const port=ReadNumber(text);
-    if (!port.Ok || port.Value<1 || port.Value>65535 || ToString(port.Value)!=text) { return AuthFailure("local_endpoint_required"); }
+    if (!port.Ok || port.Value<1 || port.Value>65535 || ToString(port.Value)!=text) { return AuthSocketFailure("local_endpoint_required"); }
     const deadline=Time.NowUs()+(timeoutMs as int64)*1000;
     const socket=Net.TryTcpOpen(address,timeoutMs);
-    if (socket<=0) { return AuthFailure(TransportError(deadline,"connect_failed")); }
+    if (socket<=0) { return AuthSocketFailure(TransportError(deadline,"connect_failed")); }
     Net.TcpSetNonblocking(socket,true);
     var auth=RespEncode(["AUTH",password]);
     if (username!="") { auth=RespEncode(["AUTH",username,password]); }
     var reader=new Reader { Socket:socket, OnSocket:true, Source:Bytes.New(0), Position:0, Remaining:limit, Nodes:4096, DeadlineUs:deadline, Poll:SocketPoll(socket), One:Bytes.New(1) };
     if (!SendBounded(socket,auth.AsBytes(),deadline) || !reader.ExpectSimple("OK")) {
-        Net.Close(socket); return AuthFailure(TransportError(deadline,"authentication_failed"));
+        Net.Close(socket); return AuthSocketFailure(TransportError(deadline,"authentication_failed"));
     }
-    Net.TcpSetNonblocking(socket,false);
-    Net.SetTimeout(socket,timeoutMs);
-    return new AuthConnection { Ok:true, Error:"", Client:new RedisClient { handle:socket, closed:false, limit:limit } };
+    return new AuthSocket { Ok:true, Error:"", Socket:socket, DeadlineUs:deadline };
+}
+pub fn ConnectLocalAuthenticated(address:string,username:string,password:string,timeoutMs:int32,limit:int32) -> AuthConnection {
+    const opened=OpenLocalAuthenticatedSocket(address,username,password,timeoutMs,limit);
+    if (!opened.Ok) { return AuthFailure(opened.Error); }
+    Net.TcpSetNonblocking(opened.Socket,false);
+    Net.SetTimeout(opened.Socket,timeoutMs);
+    return new AuthConnection { Ok:true, Error:"", Client:new RedisClient { handle:opened.Socket, closed:false, limit:limit } };
 }
 
 pub fn ConnectUrl(url: string) -> RedisClient {
@@ -498,7 +507,165 @@ class Reader {
         }
         return new Reply { Ok: true, ServerError: false, Error: "", Value: array };
     }
+    // Cancellation-aware readiness windows do not restart the frame deadline.
+    fn SubscriptionWait(token:CancellationToken) -> bool {
+        while (!token.IsCancelled() && Time.NowUs()<self.DeadlineUs) {
+            const until=Math.Imin(self.DeadlineUs,Time.NowUs()+20000);
+            if (self.Poll.Wait(1,until)) { return !token.IsCancelled(); }
+            if (Time.NowUs()<until) { return false; }
+        }
+        return false;
+    }
+    fn SubscriptionByte(token:CancellationToken) -> int32 {
+        if (self.Remaining<=0) { return -1; }
+        while (!token.IsCancelled() && Time.NowUs()<self.DeadlineUs) {
+            const count=Net.TryTcpRecvInto(self.Socket,self.One,0,1);
+            if (count==-1) { if (!self.SubscriptionWait(token)) { return -1; } continue; }
+            if (count!=1) { return -1; }
+            self.Remaining-=1; return self.One[0];
+        }
+        return -1;
+    }
+    fn SubscriptionLine(token:CancellationToken) -> Line {
+        const data=Bytes.New(64); var pos:int32=0;
+        while (pos<data.Len()) {
+            const byte=self.SubscriptionByte(token); if (byte<0 || byte==10) { break; }
+            if (byte==13) {
+                if (self.SubscriptionByte(token)!=10) { break; }
+                const raw=data.Slice(0,pos); if (!utf8.valid(raw)) { break; }
+                return new Line { Ok:true, Text:raw.AsString() };
+            }
+            data[pos]=byte; pos+=1;
+        }
+        return new Line { Ok:false, Text:"" };
+    }
+    fn SubscriptionExact(length:int32,token:CancellationToken) -> ReadBytes {
+        if (length<0 || length>self.Remaining) { return FailedBytes(); }
+        const body=Bytes.New(length); var offset:int32=0;
+        while (offset<length && !token.IsCancelled() && Time.NowUs()<self.DeadlineUs) {
+            const count=Net.TryTcpRecvInto(self.Socket,body,offset,length-offset);
+            if (count==-1) { if (!self.SubscriptionWait(token)) { return FailedBytes(); } continue; }
+            if (count<=0) { return FailedBytes(); }
+            offset+=count;
+        }
+        if (offset!=length) { return FailedBytes(); }
+        self.Remaining-=length;
+        return new ReadBytes { Ok:true, Data:body };
+    }
+    fn ReadSubscriptionBulk(maxBytes:int32,token:CancellationToken) -> ReadBytes {
+        const line=self.SubscriptionLine(token);
+        if (!line.Ok || !line.Text.StartsWith("$")) { return FailedBytes(); }
+        const length=ReadNumber(line.Text.Substr(1,line.Text.Len()-1));
+        if (!length.Ok || length.Value<0 || length.Value>maxBytes || length.Value>self.Remaining-2 || line.Text!="$"+ToString(length.Value)) { return FailedBytes(); }
+        const body=self.SubscriptionExact(length.Value as int32,token);
+        if (!body.Ok || self.SubscriptionByte(token)!=13 || self.SubscriptionByte(token)!=10) { return FailedBytes(); }
+        return new ReadBytes { Ok:true, Data:body.Data };
+    }
+    fn ReadSubscriptionFrame(token:CancellationToken) -> SubscriptionFrame {
+        const first=self.SubscriptionByte(token);
+        if (first<0) { return SubscriptionFrameFailure(Time.NowUs()>=self.DeadlineUs); }
+        if (first!=42) { return SubscriptionFrameFailure(false); }
+        const shape=self.SubscriptionLine(token); if (!shape.Ok || shape.Text!="3") { return SubscriptionFrameFailure(false); }
+        const kind=self.ReadSubscriptionBulk(16,token); if (!kind.Ok || !utf8.valid(kind.Data)) { return SubscriptionFrameFailure(false); }
+        const name=self.ReadSubscriptionBulk(1024,token); if (!name.Ok || !utf8.valid(name.Data)) { return SubscriptionFrameFailure(false); }
+        const action=kind.Data.AsString(); const channel=name.Data.AsString();
+        if (action=="message") {
+            const body=self.ReadSubscriptionBulk(self.Remaining,token); if (!body.Ok) { return SubscriptionFrameFailure(false); }
+            return new SubscriptionFrame { Ok:true, Idle:false, Kind:action, Channel:channel, Payload:body.Data, Count:0 };
+        }
+        if (action=="subscribe" || action=="unsubscribe") {
+            const count=self.SubscriptionLine(token);
+            if (!count.Ok || (count.Text!=":0" && count.Text!=":1")) { return SubscriptionFrameFailure(false); }
+            var value:int32=0; if (count.Text==":1") { value=1; }
+            return new SubscriptionFrame { Ok:true, Idle:false, Kind:action, Channel:channel, Payload:Bytes.New(0), Count:value };
+        }
+        return SubscriptionFrameFailure(false);
+    }
+
 }
+// Dedicated bounded RESP2 subscription; no ordinary command shares this socket.
+pub class SubscriptionEvent {
+    Ok:bool; Kind:string; Error:string; Channel:string; Payload:bytes; Utf8:bool;
+}
+fn SubscriptionFailure(code:string) -> SubscriptionEvent {
+    return new SubscriptionEvent { Ok:false, Kind:"error", Error:code, Channel:"", Payload:Bytes.New(0), Utf8:false };
+}
+fn SubscriptionControl(kind:string,channel:string) -> SubscriptionEvent {
+    return new SubscriptionEvent { Ok:true, Kind:kind, Error:"", Channel:channel, Payload:Bytes.New(0), Utf8:true };
+}
+class SubscriptionFrame {
+    Ok:bool; Idle:bool; Kind:string; Channel:string; Payload:bytes; Count:int32;
+}
+fn SubscriptionFrameFailure(idle:bool) -> SubscriptionFrame {
+    return new SubscriptionFrame { Ok:false, Idle:idle, Kind:"", Channel:"", Payload:Bytes.New(0), Count:0 };
+}
+fn SubscriptionReader(socket:int64,limit:int32,deadline:int64) -> Reader {
+    return new Reader { Socket:socket, OnSocket:true, Source:Bytes.New(0), Position:0, Remaining:limit, Nodes:4, DeadlineUs:deadline, Poll:SocketPoll(socket), One:Bytes.New(1) };
+}
+pub class RedisSubscriber {
+    Socket:int64; Limit:int32; Channel:string; State:string; Error:string; ControlDeadlineUs:int64;
+    pub fn Close() {
+        if (self.State!="closed") { Net.Close(self.Socket); self.State="closed"; }
+    }
+    fn FailEvent(reason:string) -> SubscriptionEvent {
+        self.Error=reason; self.Close(); return SubscriptionFailure(reason);
+    }
+    // Deliver one complete message, including messages queued before the
+    // unsubscribe ACK. No unbounded queue or silent dropping in the client.
+    pub fn Receive(timeoutMs:int32) -> SubscriptionEvent { return self.ReceiveWithCancellation(timeoutMs,Cancel.Token()); }
+    pub fn ReceiveWithCancellation(timeoutMs:int32,token:CancellationToken) -> SubscriptionEvent {
+        if (self.State!="subscribed" && self.State!="unsubscribing") { return SubscriptionFailure("connection_closed"); }
+        if (timeoutMs<1 || timeoutMs>60000) { return SubscriptionFailure("invalid_timeout"); }
+        var deadline=Time.NowUs()+(timeoutMs as int64)*1000;
+        if (self.State=="unsubscribing" && self.ControlDeadlineUs<deadline) { deadline=self.ControlDeadlineUs; }
+        if (deadline<=Time.NowUs()) { return self.FailEvent("unsubscribe_timeout"); }
+        const reader=SubscriptionReader(self.Socket,self.Limit,deadline);
+        const frame=reader.ReadSubscriptionFrame(token);
+        if (token.IsCancelled()) { return self.FailEvent("cancelled"); }
+        if (!frame.Ok) {
+            if (frame.Idle && (self.State!="unsubscribing" || Time.NowUs()<self.ControlDeadlineUs)) { return SubscriptionControl("idle",self.Channel); }
+            return self.FailEvent(TransportError(deadline,"invalid_or_closed_subscription_frame"));
+        }
+        if (frame.Channel!=self.Channel) { return self.FailEvent("subscription_identity_mismatch"); }
+        if (frame.Kind=="message") {
+            const valid=utf8.valid(frame.Payload);
+            return new SubscriptionEvent { Ok:true, Kind:"message", Error:"", Channel:self.Channel, Payload:frame.Payload, Utf8:valid };
+        }
+        if (frame.Kind=="unsubscribe" && frame.Count==0 && self.State=="unsubscribing") {
+            self.Close(); return SubscriptionControl("unsubscribed",self.Channel);
+        }
+        return self.FailEvent("unexpected_subscription_ack");
+    }
+    // Deadline spans write and all subsequent messages until the exact ACK.
+    pub fn BeginUnsubscribe(timeoutMs:int32) -> SubscriptionEvent {
+        if (self.State!="subscribed") { return SubscriptionFailure("invalid_subscription_state"); }
+        if (timeoutMs<1 || timeoutMs>60000) { return SubscriptionFailure("invalid_timeout"); }
+        self.ControlDeadlineUs=Time.NowUs()+(timeoutMs as int64)*1000;
+        if (!SendBounded(self.Socket,RespEncode(["UNSUBSCRIBE",self.Channel]).AsBytes(),self.ControlDeadlineUs)) {
+            return self.FailEvent(TransportError(self.ControlDeadlineUs,"unsubscribe_send_failed"));
+        }
+        self.State="unsubscribing";
+        return SubscriptionControl("unsubscribing",self.Channel);
+    }
+}
+fn SubscriberFailure(code:string) -> RedisSubscriber {
+    return new RedisSubscriber { Socket:-1, Limit:0, Channel:"", State:"closed", Error:code, ControlDeadlineUs:0 };
+}
+pub fn ConnectLocalSubscribed(address:string,username:string,password:string,channel:string,timeoutMs:int32,frameLimit:int32) -> RedisSubscriber {
+    if (channel.AsBytes().Len()<1 || channel.AsBytes().Len()>1024 || frameLimit<64 || frameLimit>16777216) { return SubscriberFailure("invalid_subscription_limits"); }
+    const opened=OpenLocalAuthenticatedSocket(address,username,password,timeoutMs,frameLimit);
+    if (!opened.Ok) { return SubscriberFailure(opened.Error); }
+    if (!SendBounded(opened.Socket,RespEncode(["SUBSCRIBE",channel]).AsBytes(),opened.DeadlineUs)) {
+        Net.Close(opened.Socket); return SubscriberFailure(TransportError(opened.DeadlineUs,"subscribe_send_failed"));
+    }
+    const reader=SubscriptionReader(opened.Socket,frameLimit,opened.DeadlineUs);
+    const ack=reader.ReadSubscriptionFrame(Cancel.Token());
+    if (!ack.Ok || ack.Kind!="subscribe" || ack.Channel!=channel || ack.Count!=1) {
+        Net.Close(opened.Socket); return SubscriberFailure(TransportError(opened.DeadlineUs,"invalid_subscription_ack"));
+    }
+    return new RedisSubscriber { Socket:opened.Socket, Limit:frameLimit, Channel:channel, State:"subscribed", Error:"", ControlDeadlineUs:0 };
+}
+
 class Number {
     Ok: bool;
     Value: int64;

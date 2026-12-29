@@ -34,8 +34,7 @@ fn main() {
 ## Limits
 
 Plain TCP only; use a trusted local development server. Legacy AUTH is plaintext; do not send credentials over untrusted networks. The bounded authenticated connection API enforces literal 127.0.0.1:port and never echoes credentials. Invalid UTF-8 binary replies explicitly fail rather than
-being silently replaced; binary value APIs, RESP3, Cluster, Sentinel, Pub/Sub
-receive loops, general Lua programming and pooling remain outside this implementation. Nested errors in ordinary arrays fail rather than becoming ambiguous strings; top-level EXEC command errors are typed separately. `Command` retains trap-style error semantics; Net
+being silently replaced; general binary command values, RESP3, Cluster, Sentinel, pattern/multi-channel Pub/Sub, general Lua programming and pooling remain outside this implementation. A dedicated single-channel binary subscriber is described below. Nested errors in ordinary arrays fail rather than becoming ambiguous strings; top-level EXEC command errors are typed separately. `Command` retains trap-style error semantics; Net
 transport errors may also trap, not all failures are recoverable.
 The socket timeout is not a total operation or connect deadline.
 
@@ -159,3 +158,58 @@ Ownership compatibility follow-up: RESP reader and readiness polling mutate thei
 - Prevalidation sends nothing; failure while MULTI/queueing closes before EXEC, so no transactional write was dispatched and `UnknownOutcome=false`. Failure after attempted EXEC returns no partial replies, closes and sets `UnknownOutcome=true`; reconcile rather than automatically retrying. A known WATCH abort is `Ok=false, Committed=false, UnknownOutcome=false`. No durability, failover, cluster, consensus or exactly-once guarantee.
 
 `integration/RunAuthTransaction.sh` starts only its own synthetic ACL Redis on a random loopback port, verifies child PID through authenticated INFO, disables persistence, uses an owned temporary directory and removes just its own process/build/credentials. Local Redis 8.0.2 actual VM/native both passed wrong auth/closed client, explicit reconnect, committed ordered results, execution WRONGTYPE with later successful command, zero-write local validation, queue rejection before EXEC, and WATCH conflict. Existing local Redis service was untouched. One new local TCP mock test (four cases: pre-EXEC EOF, post-EXEC EOF, malformed reply count, post-EXEC timeout) plus 14 affected existing tests passed independently in VM/native (15 each). Strict package and both consumer checks passed. Compiler SHA-256 `7b7948e17b5af4ac9f3f05f23da18bb39e177109dc383368745f605794756e7a`. No remote service, actual user credentials, TLS, WBC, Linux or Windows acceptance.
+
+## Dedicated bounded single-channel subscriber
+
+`ConnectLocalSubscribed(address, username, password, channel, timeoutMs, frameLimit)`
+opens a separate single-owner RESP2 connection on canonical literal
+127.0.0.1 only. The same deadline spans connect, synthetic/trusted ACL AUTH,
+SUBSCRIBE and exact single-channel ACK, with no alternate auth or remote
+plaintext credentials. Channel UTF-8 bytes 1–1024, timeout 1–60000 ms and frame
+cap 64 B–16 MiB; failed admission returns state `closed` and fixed diagnostic.
+
+`Receive(timeoutMs)` returns exactly one complete `SubscriptionEvent`:
+`message` with exact binary `Payload:bytes` (including NUL, empty and malformed
+UTF-8; `Utf8` explicitly indicates safe text), or `idle` only when no frame
+prefix was consumed before the deadline. Partial frame timeout, malformed
+RESP, cap, wrong channel, unexpected ACK or EOF fail closed; no partial payload.
+`ReceiveWithCancellation(timeoutMs, token)` checks the cancellation token in
+bounded readiness slices (20 ms maximum), closes and returns `cancelled` even
+if a frame was partially received. These are cooperative deadlines, not an
+OS scheduling guarantee. Close is idempotent.
+
+`BeginUnsubscribe(timeoutMs)` sends the single channel unsubscribe and enters
+`unsubscribing`; continue Receive until the exact `unsubscribed` ACK (count 0),
+after which the socket closes. Messages queued before this ACK remain ordered
+and must be delivered, not discarded. The control deadline includes send and
+all reads through ACK, and shorter Receive deadlines may return idle without
+extending it. Repeated unsubscribe is rejected. No arbitrary command, pattern,
+multi-channel, background reader or unbounded application queue is exposed.
+The server/OS may disconnect a slow reader; Redis Pub/Sub is non-durable:
+no replay, resume, delivery confirmation, at-least-once or exactly-once.
+Reconnect explicitly and resynchronize authoritative game state yourself.
+
+```wang
+const sub = redis.ConnectLocalSubscribed("127.0.0.1:6379", user, password, "game:events", 1000, 65536);
+if (sub.State == "subscribed") {
+    const event = sub.ReceiveWithCancellation(500, token);
+    if (event.Ok && event.Kind == "message" && event.Utf8) {
+        Io.Println(event.Payload.AsString());
+    }
+    sub.Close();
+}
+```
+
+Actual PID-verified disposable local Redis 8.0.2 ACL instance (16 MiB maxmemory,
+no persistence): Mac VM/native AOT both passed wrong credentials, idle without
+disconnect, exact Unicode and NUL/non-UTF8 binary, empty bulk, queued message
+before unsubscribe ACK, no subscriber after close, slow-reader oversized
+message cap, explicit fresh reconnect/no replay, and deadline-token close.
+Ten local TCP peer modes test malformed ACK/count/channel, partial deadline,
+oversize, unexpected ACK, split binary/interleaved control, absent unsubscribe
+ACK, idle and partial cancellation. Strict package and consumer ownership,
+one new test VM/native and adjacent actual AuthTransaction VM/native pass.
+Compiler SHA-256 `92faf8a68973c2c1338402b30b0ddc1ccd9add0aa677f4eb79cd293243945b74`.
+`integration/RunSubscription.sh` owns and removes its process, ACL and scratch;
+no existing service modified. No remote/TLS, Linux/WBC, Redis Cluster,
+durability or production acceptance claim.

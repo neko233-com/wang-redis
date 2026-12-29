@@ -1,0 +1,64 @@
+import "../src/Lib.wang" as Redis;
+fn Worker(endpoint:string,password:string,packed:string,output:Channel<string>) {
+    const args=packed.Split("|"); AssertEq(args.Len(),4);
+    const opened=Redis.ConnectLocalAuthenticated(endpoint,"fixture",password,1000,65536);
+    if (!opened.Ok) { output.Send("auth_failed"); return; }
+    const client=opened.Client; const result=client.ReserveRequest(args[0],"race",args[1],args[2],3000,1000);
+    output.Send(args[3]+":"+result.Code+":"+result.Fence); client.Close();
+}
+fn main() {
+    const args=Os.Args(); AssertEq(args.Len(),5);
+    const endpoint=args[0]; const password=args[1]; const ns=args[2]; const ownerA=args[3]; const ownerB=args[4];
+    const fp=Crypto.Sha256("synthetic request A"); const otherFp=Crypto.Sha256("synthetic request B");
+    const raw=Crypto.HexDecodeBytes("00ff807f4100fe");
+    const wrong=Redis.ConnectLocalAuthenticated(endpoint,"fixture",password+"wrong",1000,65536); Assert(!wrong.Ok);
+    const opened=Redis.ConnectLocalAuthenticated(endpoint,"fixture",password,1000,65536); Assert(opened.Ok); const client=opened.Client;
+    AssertEq(client.InspectRequest(ns,"race",fp,1000).Code,"missing");
+    const results:Channel<string> = Channel.Create(2);
+    wang func Worker(endpoint,password,ns+"|"+fp+"|"+ownerA+"|a",results);
+    wang func Worker(endpoint,password,ns+"|"+fp+"|"+ownerB+"|b",results);
+    const a=results.Receive(); const b=results.Receive();
+    Assert((a=="a:reserved:1"&&b=="b:pending:")||(b=="a:reserved:1"&&a=="b:pending:")||(a=="b:reserved:1"&&b=="a:pending:")||(b=="b:reserved:1"&&a=="a:pending:"));
+    var winner=ownerA; var loser=ownerB; if (a=="b:reserved:1"||b=="b:reserved:1") { winner=ownerB; loser=ownerA; }
+    const pending=client.InspectRequest(ns,"race",fp,1000); Assert(pending.Ok&&!pending.Reserved&&!pending.Completed&&pending.RemainingMs>0); AssertEq(pending.Code,"pending");
+    const same=client.ReserveRequest(ns,"race",fp,winner,3000,1000); AssertEq(same.Code,"pending"); Assert(!same.Reserved);
+    const conflict=client.ReserveRequest(ns,"race",otherFp,loser,3000,1000); Assert(!conflict.Ok&&!conflict.UnknownOutcome); AssertEq(conflict.Code,"conflict");
+    AssertEq(client.CompleteRequest(ns,"race",fp,loser,"1",raw,5000,1000).Code,"stale");
+    const complete=client.CompleteRequest(ns,"race",fp,winner,"1",raw,5000,1000); Assert(complete.Ok&&complete.Completed&&!complete.Reserved); AssertEq(Crypto.HexEncode(complete.Result),"00ff807f4100fe");
+    const cached=client.ReserveRequest(ns,"race",fp,loser,1000,1000); Assert(cached.Ok&&cached.Completed&&!cached.Reserved); AssertEq(Crypto.HexEncode(cached.Result),"00ff807f4100fe"); AssertEq(cached.Fence,"");
+    const repeat=client.CompleteRequest(ns,"race",fp,winner,"1",raw,6000,1000); Assert(repeat.Completed); Assert(repeat.RemainingMs<=cached.RemainingMs);
+    AssertEq(client.CompleteRequest(ns,"race",fp,winner,"1",Bytes.New(0),6000,1000).Code,"result_conflict");
+    AssertEq(client.CompleteRequest(ns,"race",fp,loser,"1",raw,6000,1000).Code,"stale");
+    AssertEq(client.InspectRequest(ns,"race",otherFp,1000).Code,"conflict");
+    // Pending expiry admits only a new explicit reservation. Same owner stale
+    // fence cannot complete it, and empty result is distinct from missing.
+    const old=client.ReserveRequest(ns,"expiry",fp,ownerA,50,1000); Assert(old.Reserved); AssertEq(old.Fence,"2"); Time.SleepMs(100);
+    AssertEq(client.InspectRequest(ns,"expiry",fp,1000).Code,"missing");
+    const next=client.ReserveRequest(ns,"expiry",fp,ownerA,1000,1000); Assert(next.Reserved); AssertEq(next.Fence,"3");
+    AssertEq(client.CompleteRequest(ns,"expiry",fp,ownerA,old.Fence,raw,1000,1000).Code,"stale");
+    const empty=client.CompleteRequest(ns,"expiry",fp,ownerA,next.Fence,Bytes.New(0),50,1000); Assert(empty.Completed); AssertEq(empty.Result.Len(),0);
+    const emptyRead=client.InspectRequest(ns,"expiry",fp,1000); Assert(emptyRead.Completed); AssertEq(emptyRead.Result.Len(),0); Time.SleepMs(100); AssertEq(client.InspectRequest(ns,"expiry",fp,1000).Code,"missing");
+    // Exact full result cap and wide fence; fixture-only meta seed.
+    const meta=ns+":idempotency:meta"; client.Hset(meta,"fence","9007199254740992");
+    const wide=client.ReserveRequest(ns,"cap",fp,ownerA,10000,1000); Assert(wide.Reserved); AssertEq(wide.Fence,"9007199254740993");
+    const full=Bytes.New(16384); full[0]=255; full[16383]=128;
+    const stored=client.CompleteRequest(ns,"cap",fp,ownerA,wide.Fence,full,30000,10000); if (!stored.Completed) { Io.Println("synthetic cap completion code="+stored.Code); } Assert(stored.Completed); AssertEq(stored.Result.Len(),16384); AssertEq(stored.Result[0],255); AssertEq(stored.Result[16383],128);
+    const fullRead=client.InspectRequest(ns,"cap",fp,10000); Assert(fullRead.Completed); AssertEq(Crypto.HexEncode(fullRead.Result),Crypto.HexEncode(full));
+    // ACL runtime error after writing Pending/Completed state but before its
+    // absolute expiry: record mismatch is corrupt, never a cached result.
+    const partialPending=client.ReserveRequest(ns,"partial-complete",fp,ownerA,10000,1000); Assert(partialPending.Reserved);
+    const deniedCompletion=Redis.ConnectLocalAuthenticated(endpoint,"restricted",password,1000,65536); Assert(deniedCompletion.Ok);
+    const partialComplete=deniedCompletion.Client.CompleteRequest(ns,"partial-complete",fp,ownerA,partialPending.Fence,raw,30000,1000);
+    Assert(!partialComplete.Ok&&partialComplete.UnknownOutcome&&!partialComplete.Completed); AssertEq(partialComplete.Code,"redis_error");
+    const badCompletion=client.InspectRequest(ns,"partial-complete",fp,1000); Assert(!badCompletion.Ok&&badCompletion.UnknownOutcome&&!badCompletion.Completed); AssertEq(badCompletion.Code,"corrupt");
+    client.Close(); deniedCompletion.Client.Close();
+    const restricted=Redis.ConnectLocalAuthenticated(endpoint,"restricted",password,1000,65536); Assert(restricted.Ok);
+    const partial=restricted.Client.ReserveRequest(ns,"partial",fp,ownerA,1000,1000); Assert(!partial.Ok&&partial.UnknownOutcome); AssertEq(partial.Code,"redis_error");
+    AssertEq(restricted.Client.InspectRequest(ns,"partial",fp,1000).Code,"connection_closed");
+    const recovery=Redis.ConnectLocalAuthenticated(endpoint,"fixture",password,1000,65536); Assert(recovery.Ok);
+    const corrupt=recovery.Client.InspectRequest(ns,"partial",fp,1000); Assert(!corrupt.Ok&&corrupt.UnknownOutcome&&!corrupt.Reserved&&!corrupt.Completed); AssertEq(corrupt.Code,"corrupt");
+    AssertEq(recovery.Client.ReserveRequest(ns,"partial",fp,ownerA,1000,1000).Code,"connection_closed"); recovery.Client.Close(); restricted.Client.Close();
+    const fresh=Redis.ConnectLocalAuthenticated(endpoint,"fixture",password,1000,65536); Assert(fresh.Ok);
+    const outside=fresh.Client.ReserveRequest("outside","id",fp,ownerA,1000,1000); Assert(!outside.Ok&&outside.UnknownOutcome); AssertEq(outside.Code,"redis_error"); fresh.Client.Close();
+    Io.Println("Redis request idempotency concurrent reservation, cached binary result, stale fence, expiry and fail-closed partial error passed");
+}

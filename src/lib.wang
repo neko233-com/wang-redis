@@ -212,6 +212,40 @@ pub class RedisClient {
         Net.TcpSetNonblocking(self.handle,false); return result;
     }
 
+    // Fixed request idempotency record. Inspect is read-only reconciliation;
+    // reservation does not prove that external work has not already executed.
+    pub fn ReserveRequest(namespace:string,requestKey:string,fingerprint:string,ownerToken:string,pendingTtlMs:int64,timeoutMs:int32) -> IdempotencyResult {
+        return self.IdempotencyOperation("reserve",namespace,requestKey,fingerprint,ownerToken,"",Bytes.New(0),pendingTtlMs,timeoutMs);
+    }
+    pub fn InspectRequest(namespace:string,requestKey:string,fingerprint:string,timeoutMs:int32) -> IdempotencyResult {
+        return self.IdempotencyOperation("inspect",namespace,requestKey,fingerprint,"","",Bytes.New(0),0,timeoutMs);
+    }
+    pub fn CompleteRequest(namespace:string,requestKey:string,fingerprint:string,ownerToken:string,fence:string,result:bytes,completedTtlMs:int64,timeoutMs:int32) -> IdempotencyResult {
+        return self.IdempotencyOperation("complete",namespace,requestKey,fingerprint,ownerToken,fence,result,completedTtlMs,timeoutMs);
+    }
+    fn IdempotencyOperation(operation:string,namespace:string,requestKey:string,fingerprint:string,ownerToken:string,fence:string,result:bytes,ttlMs:int64,timeoutMs:int32) -> IdempotencyResult {
+        if (self.closed) { return IdempotencyFailure("connection_closed",false); }
+        if (!ScopedIdentifier(namespace,96)||!ScopedIdentifier(requestKey,128)||!OpaqueToken(fingerprint)||timeoutMs<1||timeoutMs>60000) { return IdempotencyFailure("invalid_request",false); }
+        if (operation!="inspect"&&!OpaqueToken(ownerToken)) { return IdempotencyFailure("invalid_request",false); }
+        if ((operation=="reserve"&&(ttlMs<1||ttlMs>86400000))||(operation=="complete"&&(!ValidNamedFence(fence)||ttlMs<1||ttlMs>604800000||result.Len()>16384))) { return IdempotencyFailure("invalid_request",false); }
+        const key=namespace+":idempotency:"+Crypto.Sha256(ToString(namespace.AsBytes().Len())+":"+namespace+requestKey);
+        const meta=namespace+":idempotency:meta";
+        var digest=""; if (operation!="inspect") { digest=Crypto.Sha256Hex(ownerToken); }
+        const encoded=Crypto.HexEncode(result);
+        const wire=RespEncode(["EVAL",IdempotencyScript(),"2",meta,key,operation,fingerprint,digest,fence,encoded,ToString(ttlMs)]).AsBytes();
+        if (wire.Len()>65536) { return IdempotencyFailure("request_limit",false); }
+        const deadline=Time.NowUs()+(timeoutMs as int64)*1000;
+        Net.TcpSetNonblocking(self.handle,true);
+        if (!SendBounded(self.handle,wire,deadline)) { const code=TransportError(deadline,"redis_error"); self.Close(); return IdempotencyFailure(code,true); }
+        const reader=new Reader { Socket:self.handle, OnSocket:true, Source:Bytes.New(0), Position:0, Remaining:Math.Imin(self.limit,65536) as int32, Nodes:8, DeadlineUs:deadline, Poll:SocketPoll(self.handle), One:Bytes.New(1) };
+        const reply=reader.ParseReply(0);
+        if (!reply.Ok) { const code=TransportError(deadline,"redis_error"); self.Close(); return IdempotencyFailure(code,true); }
+        const parsed=ParseIdempotencyReply(operation,reply.Value,encoded,ttlMs);
+        if (Time.NowUs()>=deadline) { self.Close(); return IdempotencyFailure("timeout",true); }
+        if (parsed.UnknownOutcome) { self.Close(); return parsed; }
+        Net.TcpSetNonblocking(self.handle,false); return parsed;
+    }
+
     pub fn Command(args: [string]) -> json {
         var reply = self.TryCommand(args);
         if (!reply.Ok) { Panic("redis: " + reply.Error); }
@@ -796,11 +830,8 @@ fn ParseNamedLeaseReply(operation:string,value:json,requestedFence:string,reques
     if (code=="corrupt") { return NamedLeaseFailure(code,true); }
     return NamedLeaseFailure("invalid_reply",true);
 }
-fn NamedLeaseScript() -> string {
-    return r#"
-local meta,active=KEYS[1],KEYS[2]
-local operation,owner,requested_fence,requested=ARGV[1],ARGV[2],ARGV[3],tonumber(ARGV[4])
-local maximum='18446744073709551615'
+fn ExactFenceLua() -> string {
+    return r#"local maximum='18446744073709551615'
 local function number(n) return string.format('%.0f',n) end
 local function valid_fence(value,zero)
   if not value or #value<1 or #value>20 or not string.match(value,'^%d+$') then return false end
@@ -818,7 +849,13 @@ local function increment(value)
   if carry==1 then table.insert(digits,1,'1') end
   return table.concat(digits)
 end
-local time=redis.call('TIME')
+"#;
+}
+fn NamedLeaseScript() -> string {
+    return r#"
+local meta,active=KEYS[1],KEYS[2]
+local operation,owner,requested_fence,requested=ARGV[1],ARGV[2],ARGV[3],tonumber(ARGV[4])
+"#+ExactFenceLua()+r#"local time=redis.call('TIME')
 local now=tonumber(time[1])*1000+math.floor(tonumber(time[2])/1000)
 if now<0 or now>4503599540970495 then return {'corrupt'} end
 local counter=redis.call('HGET',meta,'fence')
@@ -863,6 +900,105 @@ if operation=='renew' then
   return {'renewed',lease_fence,number(requested),number(deadline)}
 end
 return {'corrupt'}
+"#;
+}
+
+
+pub class IdempotencyResult { Ok:bool; Reserved:bool; Completed:bool; UnknownOutcome:bool; Code:string; Fence:string; Result:bytes; RemainingMs:int64; }
+fn IdempotencyFailure(code:string,unknown:bool) -> IdempotencyResult {
+    return new IdempotencyResult { Ok:false, Reserved:false, Completed:false, UnknownOutcome:unknown, Code:code, Fence:"", Result:Bytes.New(0), RemainingMs:0 };
+}
+fn IdempotencyEmptyState(code:string,reserved:bool,fence:string,remaining:int64) -> IdempotencyResult {
+    return new IdempotencyResult { Ok:true, Reserved:reserved, Completed:false, UnknownOutcome:false, Code:code, Fence:fence, Result:Bytes.New(0), RemainingMs:remaining };
+}
+fn ValidResultHex(value:string) -> bool {
+    const raw=value.AsBytes(); if (raw.Len()>32768||raw.Len()%2!=0) { return false; }
+    for i in 0..raw.Len() { const c=raw[i]; if (!((c>=48&&c<=57)||(c>=97&&c<=102))) { return false; } }
+    return true;
+}
+fn ParseIdempotencyReply(operation:string,value:json,expectedHex:string,requestedTtl:int64) -> IdempotencyResult {
+    if (Json.Type(value)!="array"||Json.Len(value)<1||Json.Type(Json.Get(value,"[0]"))!="string") { return IdempotencyFailure("invalid_reply",true); }
+    const code=Json.AsString(Json.Get(value,"[0]"));
+    if (code=="reserved"||code=="completed") {
+        if ((code=="reserved"&&operation!="reserve")||Json.Len(value)!=3||Json.Type(Json.Get(value,"[1]"))!="string"||Json.Type(Json.Get(value,"[2]"))!="string") { return IdempotencyFailure("invalid_reply",true); }
+        const data=Json.AsString(Json.Get(value,"[1]")); const ttlText=Json.AsString(Json.Get(value,"[2]")); const ttl=ReadNumber(ttlText);
+        if (!ttl.Ok||ttl.Value<1||ttl.Value>604800000||ttlText!=ToString(ttl.Value)) { return IdempotencyFailure("invalid_reply",true); }
+        if (code=="reserved") {
+            if (!ValidNamedFence(data)||ttl.Value!=requestedTtl) { return IdempotencyFailure("invalid_reply",true); }
+            return IdempotencyEmptyState(code,true,data,ttl.Value);
+        }
+        if (!ValidResultHex(data)||(operation=="complete"&&data!=expectedHex)) { return IdempotencyFailure("invalid_reply",true); }
+        return new IdempotencyResult { Ok:true, Reserved:false, Completed:true, UnknownOutcome:false, Code:code, Fence:"", Result:Crypto.HexDecodeBytes(data), RemainingMs:ttl.Value };
+    }
+    if (code=="pending"&&operation!="complete"&&Json.Len(value)==2&&Json.Type(Json.Get(value,"[1]"))=="string") {
+        const text=Json.AsString(Json.Get(value,"[1]")); const ttl=ReadNumber(text);
+        if (!ttl.Ok||ttl.Value<1||ttl.Value>86400000||text!=ToString(ttl.Value)) { return IdempotencyFailure("invalid_reply",true); }
+        return IdempotencyEmptyState(code,false,"",ttl.Value);
+    }
+    if (Json.Len(value)!=1) { return IdempotencyFailure("invalid_reply",true); }
+    if (code=="missing"&&operation!="reserve") { return IdempotencyEmptyState(code,false,"",0); }
+    if (code=="conflict"||(code=="stale"&&operation=="complete")||(code=="result_conflict"&&operation=="complete")||(code=="counter_exhausted"&&operation=="reserve")) { return IdempotencyFailure(code,false); }
+    if (code=="corrupt") { return IdempotencyFailure(code,true); }
+    return IdempotencyFailure("invalid_reply",true);
+}
+fn IdempotencyScript() -> string {
+    return r#"local meta,record=KEYS[1],KEYS[2]
+local operation,fingerprint,owner,requested_fence,data,requested=ARGV[1],ARGV[2],ARGV[3],ARGV[4],ARGV[5],tonumber(ARGV[6])
+"#+ExactFenceLua()+r#"local function valid_hex(value,cap)
+  return value and #value<=cap and #value%2==0 and not string.find(value,'[^0-9a-f]')
+end
+local function no_greater(value,other)
+  return #value<#other or (#value==#other and value<=other)
+end
+local time=redis.call('TIME')
+local now=tonumber(time[1])*1000+math.floor(tonumber(time[2])/1000)
+if now<0 or now>4503599022570495 then return {'corrupt'} end
+local counter=redis.call('HGET',meta,'fence')
+local state=redis.call('HGET',record,'state')
+if not counter then
+  if redis.call('EXISTS',meta,record)~=0 then return {'corrupt'} end
+  counter='0'
+else
+  if not valid_fence(counter,true) or redis.call('HGET',meta,'version')~='1' or redis.call('HLEN',meta)~=2 or redis.call('PTTL',meta)~=-1 then return {'corrupt'} end
+end
+if state then
+  local stored_fingerprint=redis.call('HGET',record,'fingerprint')
+  local stored_owner=redis.call('HGET',record,'owner')
+  local stored_fence=redis.call('HGET',record,'fence')
+  local expires=redis.call('PEXPIRETIME',record)
+  local remaining=expires-now
+  local result=redis.call('HGET',record,'result')
+  if not valid_hex(stored_fingerprint,64) or #stored_fingerprint~=64 or not valid_hex(stored_owner,64) or #stored_owner~=64 or not valid_fence(stored_fence,false) or not no_greater(stored_fence,counter) or redis.call('HGET',record,'expires')~=number(expires) or remaining<1 then return {'corrupt'} end
+  if state=='Pending' then
+    if redis.call('HLEN',record)~=5 or result or remaining>86400000 then return {'corrupt'} end
+  elseif state=='Completed' then
+    if redis.call('HLEN',record)~=6 or not valid_hex(result,32768) or remaining>604800000 then return {'corrupt'} end
+  else return {'corrupt'} end
+  if stored_fingerprint~=fingerprint then return {'conflict'} end
+  if operation=='complete' then
+    if stored_owner~=owner or stored_fence~=requested_fence then return {'stale'} end
+    if state=='Completed' then
+      if result~=data then return {'result_conflict'} end
+      return {'completed',result,number(remaining)}
+    end
+    local deadline=now+requested
+    redis.call('HSET',record,'state','Completed','result',data,'expires',number(deadline))
+    if redis.call('PEXPIREAT',record,deadline)~=1 then return {'corrupt'} end
+    return {'completed',data,number(requested)}
+  end
+  if state=='Pending' then return {'pending',number(remaining)} end
+  return {'completed',result,number(remaining)}
+end
+if redis.call('EXISTS',record)~=0 then return {'corrupt'} end
+if operation~='reserve' then return {'missing'} end
+if counter==maximum then return {'counter_exhausted'} end
+local next=increment(counter)
+if not valid_fence(next,false) then return {'corrupt'} end
+local deadline=now+requested
+redis.call('HSET',meta,'fence',next,'version','1')
+redis.call('HSET',record,'state','Pending','fingerprint',fingerprint,'owner',owner,'fence',next,'expires',number(deadline))
+if redis.call('PEXPIREAT',record,deadline)~=1 then return {'corrupt'} end
+return {'reserved',next,number(requested)}
 "#;
 }
 

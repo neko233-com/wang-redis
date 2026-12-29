@@ -1,0 +1,44 @@
+import "../src/Lib.wang" as Redis;
+
+@Test
+fn RequestIdempotencyPrevalidationNoDispatch() {
+    const listener=Net.TcpListen("127.0.0.1:0"); const socket=Net.TcpConnect(Net.LocalAddr(listener)); const peer=Net.TcpAccept(listener); Net.SetTimeout(peer,1000);
+    const client=Redis.AdoptSocket(socket,65536,1000);
+    const owner="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const fp=Crypto.Sha256("fixture request");
+    Assert(!client.ReserveRequest("bad space","id",fp,owner,1000,100).UnknownOutcome);
+    Assert(!client.ReserveRequest("fixture","",fp,owner,1000,100).Ok);
+    Assert(!client.ReserveRequest("fixture","id","invalid",owner,1000,100).Ok);
+    Assert(!client.ReserveRequest("fixture","id",fp,owner.ToUpper(),1000,100).Ok);
+    Assert(!client.ReserveRequest("fixture","id",fp,owner,86400001,100).Ok);
+    Assert(!client.CompleteRequest("fixture","id",fp,owner,"1",Bytes.New(16385),1000,100).Ok);
+    Assert(!client.CompleteRequest("fixture","id",fp,owner,"18446744073709551616",Bytes.New(0),1000,100).Ok);
+    Assert(!client.InspectRequest("fixture","id",fp,0).Ok);
+    client.Close(); AssertEq(Net.TcpRecv(peer,1024),""); Net.Close(peer); Net.Close(listener);
+}
+
+@Test
+fn RequestIdempotencyBinaryExactAndNoReplay() {
+    const owner="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const fp=Crypto.Sha256("fixture request");
+    for mode in 0..8 {
+        const listener=Net.TcpListen("127.0.0.1:0"); const socket=Net.TcpConnect(Net.LocalAddr(listener)); const peer=Net.TcpAccept(listener); Net.SetTimeout(peer,1000);
+        const client=Redis.AdoptSocket(socket,65536,1000);
+        if (mode==0) { Net.TcpSend(peer,"*3\r\n$8\r\nreserved\r\n$20\r\n18446744073709551615\r\n$4\r\n1000\r\n"); }
+        if (mode==1) { Net.TcpSend(peer,"*3\r\n$9\r\ncompleted\r\n$8\r\n00ff807f\r\n$3\r\n900\r\n"); }
+        if (mode==2) { Net.TcpSend(peer,"*3\r\n$9\r\ncompleted\r\n$0\r\n\r\n$3\r\n900\r\n"); }
+        if (mode==3) { Net.TcpSend(peer,"*2\r\n$7\r\npending\r\n$3\r\n500\r\n"); }
+        if (mode==4) { Net.TcpSend(peer,"*1\r\n$8\r\nconflict\r\n"); }
+        if (mode==5) { Net.TcpSend(peer,"*3\r\n$9\r\ncompleted\r\n$2\r\nFF\r\n$3\r\n900\r\n"); }
+        if (mode==6) { Net.TcpSend(peer,"-ERR private-synthetic-marker\r\n"); }
+        const result=client.ReserveRequest("fixture","request-id",fp,owner,1000,40);
+        if (mode==0) { Assert(result.Ok&&result.Reserved&&!result.Completed); AssertEq(result.Fence,"18446744073709551615"); }
+        else if (mode==1) { Assert(result.Ok&&!result.Reserved&&result.Completed); AssertEq(Crypto.HexEncode(result.Result),"00ff807f"); AssertEq(result.Fence,""); }
+        else if (mode==2) { Assert(result.Completed); AssertEq(result.Result.Len(),0); }
+        else if (mode==3) { Assert(result.Ok&&!result.Reserved&&!result.Completed); AssertEq(result.Code,"pending"); AssertEq(result.RemainingMs,500); }
+        else if (mode==4) { Assert(!result.Ok&&!result.UnknownOutcome); AssertEq(result.Code,"conflict"); }
+        else { Assert(!result.Ok&&result.UnknownOutcome); AssertEq(result.Result.Len(),0); if (mode==6) { AssertEq(result.Code,"redis_error"); } if (mode==7) { AssertEq(result.Code,"timeout"); } const closed=client.ReserveRequest("fixture","request-id",fp,owner,1000,40); AssertEq(closed.Code,"connection_closed"); Assert(!closed.UnknownOutcome); }
+        client.Close(); var wire=""; while (true) { const part=Net.TcpRecv(peer,4096); if (part=="") { break; } wire+=part; }
+        Assert(!wire.Contains(owner)); Assert(!wire.Contains("request-id")); Assert(wire.Contains(Crypto.Sha256Hex(owner))); Assert(wire.Contains("fixture:idempotency:"+Crypto.Sha256("7:fixturerequest-id"))); AssertEq(wire.Split("\r\n$4\r\nEVAL\r\n").Len(),2); Net.Close(peer); Net.Close(listener);
+    }
+}

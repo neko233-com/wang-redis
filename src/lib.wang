@@ -53,7 +53,7 @@ pub class RedisClient {
     }
 
     pub fn Get(key: string) -> string {
-        let value: json = self.Command(["GET", key]);
+        const value: json = self.Command(["GET", key]);
         if (Json.Type(value) == "null") {
             return "";
         }
@@ -85,7 +85,7 @@ pub class RedisClient {
     }
 
     pub fn Hget(key: string, field: string) -> string {
-        let value: json = self.Command(["HGET", key, field]);
+        const value: json = self.Command(["HGET", key, field]);
         if (Json.Type(value) == "null") {
             return "";
         }
@@ -97,10 +97,10 @@ pub class RedisClient {
     }
 
     pub fn Lrange(key: string, start: int64, stop: int64) -> List<string> {
-        let value: json = self.Command(["LRANGE", key, ToString(start), ToString(stop)]);
-        let out: List<string> = List.New();
+        const value: json = self.Command(["LRANGE", key, ToString(start), ToString(stop)]);
+        const out: List<string> = List.New();
         if (Json.Type(value) == "array") {
-            let n: int64 = Json.Len(value);
+            const n: int64 = Json.Len(value);
             var i: int64 = 0;
             while (i < n) {
                 out.Push(Json.AsString(Json.Get(value, "[" + ToString(i) + "]")));
@@ -123,13 +123,13 @@ pub class RedisClient {
 }
 
 pub fn Connect(host: string, port: int32) -> RedisClient {
-    let handle: int64 = Net.TcpConnect(host + ":" + ToString(port));
+    const handle: int64 = Net.TcpConnect(host + ":" + ToString(port));
     Net.SetTimeout(handle, 5000);
     return new RedisClient { handle: handle, closed: false, limit: 16777216 };
 }
 
 pub fn ConnectUrl(url: string) -> RedisClient {
-    let text: string = url.Trim();
+    const text: string = url.Trim();
     var rest: string = text;
     if (text.StartsWith("redis://")) {
         rest = text.Substr(8, text.Len() - 8);
@@ -137,7 +137,7 @@ pub fn ConnectUrl(url: string) -> RedisClient {
     var host: string = "127.0.0.1";
     var port: int32 = 6379;
     if (rest.Contains(":")) {
-        let parts: [string] = rest.Split(":");
+        const parts: [string] = rest.Split(":");
         host = parts[0];
         port = ParseI32(parts[1]);
     } else {
@@ -150,8 +150,8 @@ pub fn RespEncode(args: [string]) -> string {
     var out: string = "*" + ToString(args.Len()) + "\r\n";
     var i: int64 = 0;
     while (i < args.Len()) {
-        let arg: string = args[i];
-        let bytes: int64 = arg.AsBytes().Len();
+        const arg: string = args[i];
+        const bytes: int64 = arg.AsBytes().Len();
         out += "$" + ToString(bytes) + "\r\n" + arg + "\r\n";
         i += 1;
     }

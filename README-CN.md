@@ -36,3 +36,6 @@ ClaimOnce 使用 SET NX PX 短期去重，不能保证跨业务操作 exactly-on
 原子去重均通过。只启动并清理自己独享的临时 Redis 及夹具。
 VM 测试 host 不导入 shell env，测试将 Lease.test.wang 中 Port/Prefix
 代入已验证端口和唯一前缀后运行，详细见英文 README。
+
+
+2026-12-29：旧声明迁移到 `const`；当前 Mac arm64 编译器严格 VM/native 各 10/10。未重新验证真实服务。

@@ -97,3 +97,8 @@ into an owned temporary fixture with only `Port()` and `Prefix()` replaced
 by the verified local server port and per-run test prefix, then ran
 `wang test <fixture> --strict -j 1` and
 `wang test <fixture> --strict --native -j 1`. Fixture and test server data removed.
+
+
+2026-12-29: canonical Wang `const` declaration migration. Current Mac arm64
+compiler passed strict VM/native targeted suites 10/10 each. Earlier live
+service receipts are unchanged; this is not a new live-service or TLS claim.

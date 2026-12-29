@@ -1,0 +1,49 @@
+import "../src/Lib.wang" as Redis;
+fn ScopeKey(ns:string,stream:string) -> string { return ns+":stream:"+Crypto.Sha256(ToString(ns.AsBytes().Len())+":"+ns+stream); }
+fn GroupWorker(endpoint:string,password:string,packed:string,output:Channel<string>) {
+    const args=packed.Split("|"); const auth=Redis.ConnectLocalAuthenticated(endpoint,"fixture",password,1000,1048576);
+    if (!auth.Ok) { output.Send("auth_failed"); return; }
+    const client=auth.Client; const reply=client.ReadStreamGroup(args[0],"race","race-group",args[1],1,0,1000);
+    if (reply.Ok&&reply.Messages.Len()==1) { output.Send("received:"+reply.Messages.Get(0).Id); }
+    else { output.Send(reply.Code); } client.Close();
+}
+fn main() {
+    const args=Os.Args(); AssertEq(args.Len(),3); const endpoint=args[0]; const password=args[1]; const ns=args[2];
+    const wrong=Redis.ConnectLocalAuthenticated(endpoint,"fixture",password+"wrong",1000,1048576); Assert(!wrong.Ok);
+    const opened=Redis.ConnectLocalAuthenticated(endpoint,"fixture",password,1000,1048576); Assert(opened.Ok); const client=opened.Client;
+    const second=Redis.ConnectLocalAuthenticated(endpoint,"fixture",password,1000,1048576); Assert(second.Ok); const other=second.Client;
+    const raw=Crypto.HexDecodeBytes("00ff807f4100fe");
+    const a=client.AddStreamBinary(ns,"events",raw,1000); Assert(a.Ok); const b=client.AddStreamBinary(ns,"events",Bytes.New(0),1000); Assert(b.Ok); Assert(a.Id!=b.Id);
+    const group=client.CreateStreamGroup(ns,"events","workers",true,1000); Assert(group.Ok); AssertEq(group.Code,"created");
+    AssertEq(client.CreateStreamGroup(ns,"events","workers",false,1000).Code,"already_exists");
+    Assert(client.CreateStreamGroup(ns,"events","future",false,1000).Ok); AssertEq(client.ReadStreamGroup(ns,"events","future","new",1,0,1000).Code,"empty");
+    const got=client.ReadStreamGroup(ns,"events","workers","first",2,0,1000); Assert(got.Ok); AssertEq(got.Messages.Len(),2);
+    AssertEq(got.Messages.Get(0).Id,a.Id); AssertEq(Crypto.HexEncode(got.Messages.Get(0).Payload),"00ff807f4100fe"); AssertEq(got.Messages.Get(1).Id,b.Id); AssertEq(got.Messages.Get(1).Payload.Len(),0);
+    AssertEq(client.AckStream(ns,"events","workers",[a.Id],1000).Count,1);
+    const pending=client.TryCommand(["XPENDING",ScopeKey(ns,"events"),"workers"]); Assert(pending.Ok); AssertEq(Json.AsI64(Json.Get(pending.Value,"[0]")),1);
+    AssertEq(other.ReadStreamGroup(ns,"events","workers","second",2,0,1000).Code,"empty");
+    Time.SleepMs(100);
+    const reclaimed=other.AutoClaimStream(ns,"events","workers","second",50,"0-0",4,1000); Assert(reclaimed.Ok); AssertEq(reclaimed.NextCursor,"0-0"); AssertEq(reclaimed.Messages.Len(),1); AssertEq(reclaimed.Messages.Get(0).Id,b.Id); AssertEq(reclaimed.Messages.Get(0).Payload.Len(),0); AssertEq(reclaimed.DeletedIds.Len(),0);
+    AssertEq(other.AckStream(ns,"events","workers",[b.Id],1000).Count,1); AssertEq(other.AckStream(ns,"events","workers",[b.Id],1000).Count,0);
+    const noPending=client.TryCommand(["XPENDING",ScopeKey(ns,"events"),"workers"]); Assert(noPending.Ok); AssertEq(Json.AsI64(Json.Get(noPending.Value,"[0]")),0);
+    // Explicit fixture-only trim/delete of a pending ID demonstrates reported
+    // deleted IDs. The library never performs retention deletion itself.
+    const lost=client.AddStreamBinary(ns,"events",raw,1000); Assert(lost.Ok);
+    const assigned=client.ReadStreamGroup(ns,"events","workers","first",1,0,1000); AssertEq(assigned.Messages.Get(0).Id,lost.Id);
+    const deleted=client.TryCommand(["XDEL",ScopeKey(ns,"events"),lost.Id]); Assert(deleted.Ok); AssertEq(Json.AsI64(deleted.Value),1); Time.SleepMs(100);
+    const missing=other.AutoClaimStream(ns,"events","workers","second",50,"0-0",4,1000); Assert(missing.Ok); AssertEq(missing.Messages.Len(),0); AssertEq(missing.DeletedIds.Len(),1); AssertEq(missing.DeletedIds.Get(0),lost.Id);
+    // Actual maximum binary payload, no hex storage/wire amplification.
+    const full=Bytes.New(16384); full[0]=255; full[16383]=128;
+    const added=client.AddStreamBinary(ns,"events",full,3000); Assert(added.Ok);
+    const large=other.ReadStreamGroup(ns,"events","workers","second",1,0,3000); AssertEq(large.Messages.Len(),1); AssertEq(large.Messages.Get(0).Id,added.Id); AssertEq(Crypto.HexEncode(large.Messages.Get(0).Payload),Crypto.HexEncode(full));
+    AssertEq(other.AckStream(ns,"events","workers",[added.Id],1000).Count,1);
+    const future=client.ReadStreamGroup(ns,"events","future","new",2,0,3000); AssertEq(future.Messages.Len(),1); AssertEq(future.Messages.Get(0).Id,added.Id); AssertEq(client.AckStream(ns,"events","future",[added.Id],1000).Count,1);
+    const before=Time.NowUs(); const blocked=client.ReadStreamGroup(ns,"events","workers","first",1,100,3000); Assert(blocked.Ok); AssertEq(blocked.Code,"empty"); Assert(Time.NowUs()-before>=50000); Assert(Time.NowUs()-before<3000000);
+    const wrongGroup=other.ReadStreamGroup(ns,"events","absent","second",1,0,1000); Assert(!wrongGroup.Ok&&!wrongGroup.UnknownOutcome); AssertEq(wrongGroup.Code,"group_missing"); AssertEq(other.Ping(),"PONG");
+    // Two independent consumers competing for one new event.
+    Assert(client.CreateStreamGroup(ns,"race","race-group",true,1000).Ok); const race=client.AddStreamBinary(ns,"race",raw,1000); Assert(race.Ok);
+    const results:Channel<string> = Channel.Create(2); wang func GroupWorker(endpoint,password,ns+"|a",results); wang func GroupWorker(endpoint,password,ns+"|b",results);
+    const first=results.Receive(); const secondResult=results.Receive(); Assert((first=="received:"+race.Id&&secondResult=="empty")||(secondResult=="received:"+race.Id&&first=="empty")); AssertEq(client.AckStream(ns,"race","race-group",[race.Id],1000).Count,1);
+    const outside=other.AddStreamBinary("outside","events",raw,1000); Assert(!outside.Ok&&outside.UnknownOutcome); AssertEq(other.AddStreamBinary(ns,"events",raw,1000).Code,"connection_closed");
+    client.Close(); other.Close(); Io.Println("Redis Streams ACL binary group delivery, pending reclaim/deleted, bounded read and competitive consumers passed");
+}

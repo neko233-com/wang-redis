@@ -246,6 +246,77 @@ pub class RedisClient {
         Net.TcpSetNonblocking(self.handle,false); return parsed;
     }
 
+    // Fixed RESP2 Streams commands, one idle ordinary connection owner.
+    pub fn AddStreamBinary(namespace:string,stream:string,payload:bytes,timeoutMs:int32) -> StreamAddResult {
+        if (self.closed) { return StreamAddFailure("connection_closed",false); }
+        if (!ValidStreamScope(namespace,stream)||payload.Len()>16384||!ValidStreamTimeout(timeoutMs)) { return StreamAddFailure("invalid_stream",false); }
+        const key=StreamKey(namespace,stream);
+        const header="*5\r\n"+StreamTextBulk("XADD")+StreamTextBulk(key)+StreamTextBulk("*")+StreamTextBulk("payload")+"$"+ToString(payload.Len())+"\r\n";
+        const deadline=Time.NowUs()+(timeoutMs as int64)*1000;
+        Net.TcpSetNonblocking(self.handle,true);
+        if (!SendBounded(self.handle,header.AsBytes(),deadline)||!SendBounded(self.handle,payload,deadline)||!SendBounded(self.handle,"\r\n".AsBytes(),deadline)) { const code=TransportError(deadline,"stream_send_failed"); self.Close(); return StreamAddFailure(code,true); }
+        const reader=StreamReader(self.handle,self.limit,deadline);
+        const id=reader.StreamBulk(41);
+        if (!id.Ok || !utf8.valid(id.Data) || !ValidStreamId(id.Data.AsString(),false) || Time.NowUs()>=deadline) { const code=TransportError(deadline,"invalid_stream_reply"); self.Close(); return StreamAddFailure(code,true); }
+        Net.TcpSetNonblocking(self.handle,false);
+        return new StreamAddResult { Ok:true, UnknownOutcome:false, Code:"added", Id:id.Data.AsString() };
+    }
+    pub fn CreateStreamGroup(namespace:string,stream:string,group:string,fromBeginning:bool,timeoutMs:int32) -> StreamControlResult {
+        if (self.closed) { return StreamControlFailure("connection_closed",false); }
+        if (!ValidStreamScope(namespace,stream)||!ScopedIdentifier(group,128)||!ValidStreamTimeout(timeoutMs)) { return StreamControlFailure("invalid_stream",false); }
+        var start="$"; if (fromBeginning) { start="0"; }
+        const deadline=Time.NowUs()+(timeoutMs as int64)*1000; Net.TcpSetNonblocking(self.handle,true);
+        if (!SendBounded(self.handle,RespEncode(["XGROUP","CREATE",StreamKey(namespace,stream),group,start,"MKSTREAM"]).AsBytes(),deadline)) { const code=TransportError(deadline,"stream_send_failed"); self.Close(); return StreamControlFailure(code,true); }
+        const reader=StreamReader(self.handle,self.limit,deadline); const line=reader.ReadLine();
+        if (line.Ok&&Time.NowUs()<deadline) {
+            if (line.Text=="+OK") { Net.TcpSetNonblocking(self.handle,false); return StreamControlSuccess("created",0); }
+            if (line.Text.StartsWith("-BUSYGROUP ")) { Net.TcpSetNonblocking(self.handle,false); return StreamControlSuccess("already_exists",0); }
+        }
+        const code=TransportError(deadline,"stream_group_error"); self.Close(); return StreamControlFailure(code,true);
+    }
+    // New entries only (">"), no NOACK. Block=0 means omit BLOCK, never
+    // Redis's infinite BLOCK 0. Attempted dispatch may create pending work.
+    pub fn ReadStreamGroup(namespace:string,stream:string,group:string,consumer:string,count:int32,blockMs:int32,timeoutMs:int32) -> StreamReadResult {
+        if (self.closed) { return StreamReadFailure("connection_closed",false); }
+        if (!ValidStreamScope(namespace,stream)||!ScopedIdentifier(group,128)||!ScopedIdentifier(consumer,128)||count<1||count>32||blockMs<0||!ValidStreamTimeout(timeoutMs)||blockMs>=timeoutMs) { return StreamReadFailure("invalid_stream",false); }
+        const key=StreamKey(namespace,stream); var args:[string]=["XREADGROUP","GROUP",group,consumer,"COUNT",ToString(count),"STREAMS",key,">"];
+        if (blockMs>0) { args=["XREADGROUP","GROUP",group,consumer,"COUNT",ToString(count),"BLOCK",ToString(blockMs),"STREAMS",key,">"]; }
+        const deadline=Time.NowUs()+(timeoutMs as int64)*1000; Net.TcpSetNonblocking(self.handle,true);
+        if (!SendBounded(self.handle,RespEncode(args).AsBytes(),deadline)) { const code=TransportError(deadline,"stream_send_failed"); self.Close(); return StreamReadFailure(code,true); }
+        const reader=StreamReader(self.handle,self.limit,deadline);
+        const result=reader.ParseStreamRead(key,count);
+        if (Time.NowUs()>=deadline||result.UnknownOutcome) { const code=TransportError(deadline,result.Code); self.Close(); return StreamReadFailure(code,true); }
+        Net.TcpSetNonblocking(self.handle,false); return result;
+    }
+    pub fn AckStream(namespace:string,stream:string,group:string,ids:[string],timeoutMs:int32) -> StreamControlResult {
+        if (self.closed) { return StreamControlFailure("connection_closed",false); }
+        if (!ValidStreamScope(namespace,stream)||!ScopedIdentifier(group,128)||ids.Len()<1||ids.Len()>64||!ValidStreamTimeout(timeoutMs)) { return StreamControlFailure("invalid_stream",false); }
+        for i in 0..ids.Len() { if (!ValidStreamId(ids[i],false)) { return StreamControlFailure("invalid_stream_id",false); } for j in 0..i { if (ids[i]==ids[j]) { return StreamControlFailure("invalid_stream_id",false); } } }
+        var wire="*"+ToString(ids.Len()+3)+"\r\n"+StreamTextBulk("XACK")+StreamTextBulk(StreamKey(namespace,stream))+StreamTextBulk(group);
+        for i in 0..ids.Len() { wire+=StreamTextBulk(ids[i]); }
+        const deadline=Time.NowUs()+(timeoutMs as int64)*1000; Net.TcpSetNonblocking(self.handle,true);
+        if (!SendBounded(self.handle,wire.AsBytes(),deadline)) { const code=TransportError(deadline,"stream_send_failed"); self.Close(); return StreamControlFailure(code,true); }
+        const reader=StreamReader(self.handle,self.limit,deadline); const line=reader.ReadLine();
+        if (line.Ok&&Time.NowUs()<deadline) {
+            if (line.Text.StartsWith("-NOGROUP ")) { Net.TcpSetNonblocking(self.handle,false); return StreamControlFailure("group_missing",false); }
+            if (line.Text.StartsWith(":")) { const value=ReadNumber(line.Text.Substr(1,line.Text.Len()-1)); if (value.Ok&&value.Value>=0&&value.Value<=ids.Len()&&line.Text==":"+ToString(value.Value)) { Net.TcpSetNonblocking(self.handle,false); return StreamControlSuccess("acknowledged",value.Value); } }
+        }
+        const code=TransportError(deadline,"invalid_stream_ack"); self.Close(); return StreamControlFailure(code,true);
+    }
+    // Redis7+ XAUTOCLAIM: bounded scan (server at most 10*COUNT), explicit
+    // cursor and deleted pending IDs; never hides possible trimmed payload loss.
+    pub fn AutoClaimStream(namespace:string,stream:string,group:string,consumer:string,minimumIdleMs:int64,startId:string,count:int32,timeoutMs:int32) -> StreamReadResult {
+        if (self.closed) { return StreamReadFailure("connection_closed",false); }
+        if (!ValidStreamScope(namespace,stream)||!ScopedIdentifier(group,128)||!ScopedIdentifier(consumer,128)||minimumIdleMs<1||minimumIdleMs>86400000||!ValidStreamId(startId,true)||count<1||count>32||!ValidStreamTimeout(timeoutMs)) { return StreamReadFailure("invalid_stream",false); }
+        const args=["XAUTOCLAIM",StreamKey(namespace,stream),group,consumer,ToString(minimumIdleMs),startId,"COUNT",ToString(count)];
+        const deadline=Time.NowUs()+(timeoutMs as int64)*1000; Net.TcpSetNonblocking(self.handle,true);
+        if (!SendBounded(self.handle,RespEncode(args).AsBytes(),deadline)) { const code=TransportError(deadline,"stream_send_failed"); self.Close(); return StreamReadFailure(code,true); }
+        const reader=StreamReader(self.handle,self.limit,deadline);
+        const result=reader.ParseStreamAutoClaim(count);
+        if (Time.NowUs()>=deadline||result.UnknownOutcome) { const code=TransportError(deadline,result.Code); self.Close(); return StreamReadFailure(code,true); }
+        Net.TcpSetNonblocking(self.handle,false); return result;
+    }
+
     pub fn Command(args: [string]) -> json {
         var reply = self.TryCommand(args);
         if (!reply.Ok) { Panic("redis: " + reply.Error); }
@@ -1002,6 +1073,38 @@ return {'reserved',next,number(requested)}
 "#;
 }
 
+
+pub class StreamAddResult { Ok:bool; UnknownOutcome:bool; Code:string; Id:string; }
+pub class StreamControlResult { Ok:bool; UnknownOutcome:bool; Code:string; Count:int64; }
+pub class StreamMessage { Id:string; Payload:bytes; }
+pub class StreamReadResult { Ok:bool; UnknownOutcome:bool; Code:string; Messages:List<StreamMessage>; NextCursor:string; DeletedIds:List<string>; }
+fn StreamAddFailure(code:string,unknown:bool) -> StreamAddResult { return new StreamAddResult { Ok:false, UnknownOutcome:unknown, Code:code, Id:"" }; }
+fn StreamControlFailure(code:string,unknown:bool) -> StreamControlResult { return new StreamControlResult { Ok:false, UnknownOutcome:unknown, Code:code, Count:0 }; }
+fn StreamControlSuccess(code:string,count:int64) -> StreamControlResult { return new StreamControlResult { Ok:true, UnknownOutcome:false, Code:code, Count:count }; }
+fn StreamReadFailure(code:string,unknown:bool) -> StreamReadResult { const messages:List<StreamMessage> = List.New(); const deleted:List<string> = List.New(); return new StreamReadResult { Ok:false, UnknownOutcome:unknown, Code:code, Messages:messages, NextCursor:"", DeletedIds:deleted }; }
+fn StreamReadEmpty() -> StreamReadResult { const messages:List<StreamMessage> = List.New(); const deleted:List<string> = List.New(); return new StreamReadResult { Ok:true, UnknownOutcome:false, Code:"empty", Messages:messages, NextCursor:"", DeletedIds:deleted }; }
+fn ValidStreamScope(namespace:string,stream:string) -> bool { return ScopedIdentifier(namespace,96)&&ScopedIdentifier(stream,128); }
+fn ValidStreamTimeout(timeoutMs:int32) -> bool { return timeoutMs>=1&&timeoutMs<=60000; }
+fn StreamKey(namespace:string,stream:string) -> string { return namespace+":stream:"+Crypto.Sha256(ToString(namespace.AsBytes().Len())+":"+namespace+stream); }
+fn StreamTextBulk(value:string) -> string { return "$"+ToString(value.AsBytes().Len())+"\r\n"+value+"\r\n"; }
+fn ValidStreamId(id:string,allowZero:bool) -> bool {
+    if (id.AsBytes().Len()<3||id.AsBytes().Len()>41) { return false; }
+    const parts=id.Split("-"); if (parts.Len()!=2) { return false; }
+    if ((parts[0]!="0"&&!ValidNamedFence(parts[0]))||(parts[1]!="0"&&!ValidNamedFence(parts[1]))) { return false; }
+    return allowZero||id!="0-0";
+}
+fn CompareStreamDecimal(a:string,b:string) -> int32 {
+    const left=a.AsBytes(); const right=b.AsBytes(); if (left.Len()<right.Len()) { return -1; } if (left.Len()>right.Len()) { return 1; }
+    for i in 0..left.Len() { if (left[i]<right[i]) { return -1; } if (left[i]>right[i]) { return 1; } } return 0;
+}
+fn StreamIdBefore(a:string,b:string) -> bool {
+    const left=a.Split("-"); const right=b.Split("-"); const time=CompareStreamDecimal(left[0],right[0]);
+    return time<0||(time==0&&CompareStreamDecimal(left[1],right[1])<0);
+}
+fn StreamReader(socket:int64,limit:int32,deadline:int64) -> Reader {
+    return new Reader { Socket:socket, OnSocket:true, Source:Bytes.New(0), Position:0, Remaining:Math.Imin(limit,1048576) as int32, Nodes:1024, DeadlineUs:deadline, Poll:SocketPoll(socket), One:Bytes.New(1) };
+}
+
 fn PipelineAllowed(command: string) -> bool {
     var c = command.ToUpper();
     return c=="PING" || c=="GET" || c=="MGET" || c=="SET" || c=="MSET" ||
@@ -1115,6 +1218,62 @@ class Reader {
         }
         return new Line { Ok:false, Text:"" };
     }
+    fn StreamBulk(maxBytes:int32) -> ReadBytes {
+        const line=self.ReadLine(); if (!line.Ok||!line.Text.StartsWith("$")) { return FailedBytes(); }
+        const length=ReadNumber(line.Text.Substr(1,line.Text.Len()-1));
+        if (!length.Ok||length.Value<0||length.Value>maxBytes||length.Value>self.Remaining-2||line.Text!="$"+ToString(length.Value)) { return FailedBytes(); }
+        const data=self.ReadExact(length.Value as int32);
+        if (!data.Ok||self.ReadByte()!=13||self.ReadByte()!=10) { return FailedBytes(); }
+        return new ReadBytes { Ok:true, Data:data.Data };
+    }
+    fn StreamArraySize(line:Line,maximum:int32,allowNull:bool) -> int32 {
+        if (!line.Ok||!line.Text.StartsWith("*")) { return -2; }
+        const size=ReadNumber(line.Text.Substr(1,line.Text.Len()-1));
+        if (!size.Ok||line.Text!="*"+ToString(size.Value)) { return -2; }
+        if (size.Value==-1&&allowNull) { return -1; }
+        if (size.Value<0||size.Value>maximum) { return -2; }
+        return size.Value as int32;
+    }
+    fn StreamEntries(maxCount:int32) -> StreamReadResult {
+        const count=self.StreamArraySize(self.ReadLine(),maxCount,false);
+        if (count<0) { return StreamReadFailure("invalid_stream_entries",true); }
+        const messages:List<StreamMessage> = List.New(); const deleted:List<string> = List.New(); var previous="";
+        for i in 0..count {
+            if (self.StreamArraySize(self.ReadLine(),2,false)!=2) { return StreamReadFailure("invalid_stream_entry",true); }
+            const idData=self.StreamBulk(41); if (!idData.Ok||!utf8.valid(idData.Data)) { return StreamReadFailure("invalid_stream_id",true); }
+            const id=idData.Data.AsString(); if (!ValidStreamId(id,false)||(previous!=""&&!StreamIdBefore(previous,id))) { return StreamReadFailure("invalid_stream_id",true); } previous=id;
+            if (self.StreamArraySize(self.ReadLine(),2,false)!=2) { return StreamReadFailure("invalid_stream_fields",true); }
+            const field=self.StreamBulk(7); if (!field.Ok||!utf8.valid(field.Data)||field.Data.AsString()!="payload") { return StreamReadFailure("invalid_stream_field",true); }
+            const payload=self.StreamBulk(16384); if (!payload.Ok) { return StreamReadFailure("invalid_stream_payload",true); }
+            messages.Push(new StreamMessage { Id:id, Payload:payload.Data });
+        }
+        return new StreamReadResult { Ok:true, UnknownOutcome:false, Code:"messages", Messages:messages, NextCursor:"", DeletedIds:deleted };
+    }
+    fn ParseStreamRead(key:string,maxCount:int32) -> StreamReadResult {
+        const line=self.ReadLine(); if (line.Ok&&line.Text.StartsWith("-NOGROUP ")) { return StreamReadFailure("group_missing",false); }
+        const count=self.StreamArraySize(line,1,true);
+        if (count==-1) { return StreamReadEmpty(); }
+        if (count!=1||self.StreamArraySize(self.ReadLine(),2,false)!=2) { return StreamReadFailure("invalid_stream_reply",true); }
+        const name=self.StreamBulk(256); if (!name.Ok||!utf8.valid(name.Data)||name.Data.AsString()!=key) { return StreamReadFailure("invalid_stream_key",true); }
+        const entries=self.StreamEntries(maxCount); if (entries.Ok&&entries.Messages.Len()<1) { return StreamReadFailure("invalid_stream_entries",true); }
+        return entries;
+    }
+    fn ParseStreamAutoClaim(maxCount:int32) -> StreamReadResult {
+        const line=self.ReadLine(); if (line.Ok&&line.Text.StartsWith("-NOGROUP ")) { return StreamReadFailure("group_missing",false); }
+        if (self.StreamArraySize(line,3,false)!=3) { return StreamReadFailure("invalid_claim_reply",true); }
+        const cursor=self.StreamBulk(41); if (!cursor.Ok||!utf8.valid(cursor.Data)||!ValidStreamId(cursor.Data.AsString(),true)) { return StreamReadFailure("invalid_claim_cursor",true); }
+        const result=self.StreamEntries(maxCount); if (!result.Ok) { return result; }
+        const count=self.StreamArraySize(self.ReadLine(),maxCount*10,false);
+        if (count<0) { return StreamReadFailure("invalid_claim_deleted",true); }
+        var previous=""; for i in 0..count {
+            const deleted=self.StreamBulk(41); if (!deleted.Ok||!utf8.valid(deleted.Data)) { return StreamReadFailure("invalid_claim_deleted",true); }
+            const id=deleted.Data.AsString(); if (!ValidStreamId(id,false)||(previous!=""&&!StreamIdBefore(previous,id))) { return StreamReadFailure("invalid_claim_deleted",true); }
+            for j in 0..result.Messages.Len() { if (result.Messages.Get(j).Id==id) { return StreamReadFailure("invalid_claim_deleted",true); } }
+            previous=id; result.DeletedIds.Push(id);
+        }
+        result.Code="claimed"; result.NextCursor=cursor.Data.AsString(); return result;
+    }
+
     fn ExpectSimple(expected:string) -> bool {
         if (self.Nodes<=0) { return false; }
         self.Nodes-=1;

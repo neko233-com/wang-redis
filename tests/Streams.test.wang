@@ -1,0 +1,64 @@
+import "../src/Lib.wang" as Redis;
+
+fn TestKey() -> string { return "fixture:stream:"+Crypto.Sha256("7:fixtureevents"); }
+fn Bulk(value:string) -> string { return "$"+ToString(value.AsBytes().Len())+"\r\n"+value+"\r\n"; }
+@Test
+fn StreamsPrevalidationDoesNotDispatch() {
+    const listener=Net.TcpListen("127.0.0.1:0"); const socket=Net.TcpConnect(Net.LocalAddr(listener)); const peer=Net.TcpAccept(listener); Net.SetTimeout(peer,1000);
+    const client=Redis.AdoptSocket(socket,65536,1000);
+    Assert(!client.AddStreamBinary("bad space","events",Bytes.New(0),100).UnknownOutcome);
+    Assert(!client.AddStreamBinary("fixture","events",Bytes.New(16385),100).Ok);
+    Assert(!client.CreateStreamGroup("fixture","events","bad group",true,100).Ok);
+    Assert(!client.ReadStreamGroup("fixture","events","group","consumer",33,0,100).Ok);
+    Assert(!client.ReadStreamGroup("fixture","events","group","consumer",1,100,100).Ok);
+    Assert(!client.AckStream("fixture","events","group",["1-1","1-1"],100).Ok);
+    Assert(!client.AckStream("fixture","events","group",["18446744073709551616-1"],100).Ok);
+    Assert(!client.AckStream("fixture","events","group",["0-0"],100).Ok);
+    Assert(!client.AutoClaimStream("fixture","events","group","consumer",0,"0-0",1,100).Ok);
+    client.Close(); AssertEq(Net.TcpRecv(peer,1024),""); Net.Close(peer); Net.Close(listener);
+}
+@Test
+fn StreamsBinaryAddExactWire() {
+    const listener=Net.TcpListen("127.0.0.1:0"); const socket=Net.TcpConnect(Net.LocalAddr(listener)); const peer=Net.TcpAccept(listener); Net.SetTimeout(peer,1000);
+    const client=Redis.AdoptSocket(socket,65536,1000); const payload=Crypto.HexDecodeBytes("00ff807f");
+    Net.TcpSend(peer,"$3\r\n1-1\r\n"); const result=client.AddStreamBinary("fixture","events",payload,1000); Assert(result.Ok); AssertEq(result.Id,"1-1"); client.Close();
+    const captured=Bytes.New(4096); var offset:int32=0;
+    while (true) { const n=Net.TryTcpRecvInto(peer,captured,offset,captured.Len()-offset); if (n<=0) { break; } offset+=n; }
+    const header="*5\r\n"+Bulk("XADD")+Bulk(TestKey())+Bulk("*")+Bulk("payload")+"$4\r\n";
+    AssertEq(Crypto.HexEncode(captured.Slice(0,offset)),Crypto.HexEncode(header.AsBytes())+"00ff807f0d0a"); Net.Close(peer); Net.Close(listener);
+}
+@Test
+fn StreamsReadBinaryAndFailClosed() {
+    for mode in 0..8 {
+        const listener=Net.TcpListen("127.0.0.1:0"); const socket=Net.TcpConnect(Net.LocalAddr(listener)); const peer=Net.TcpAccept(listener); Net.SetTimeout(peer,1000);
+        const client=Redis.AdoptSocket(socket,65536,1000);
+        const prefix="*1\r\n*2\r\n"+Bulk(TestKey())+"*1\r\n*2\r\n";
+        if (mode==0) { Net.TcpSend(peer,prefix+Bulk("1-1")+"*2\r\n"+Bulk("payload")+"$4\r\n"); const payload=Crypto.HexDecodeBytes("00ff807f"); AssertEq(Net.TryTcpSendWindow(peer,payload,0,4),4); Net.TcpSend(peer,"\r\n"); }
+        if (mode==1) { Net.TcpSend(peer,"*-1\r\n"); }
+        if (mode==2) { Net.TcpSend(peer,"-NOGROUP synthetic private detail\r\n"); }
+        if (mode==3) { Net.TcpSend(peer,prefix+Bulk("01-1")+"*2\r\n"+Bulk("payload")+Bulk("x")); }
+        if (mode==4) { Net.TcpSend(peer,prefix+Bulk("1-1")+"*2\r\n"+Bulk("wrong")+Bulk("x")); }
+        if (mode==5) { Net.TcpSend(peer,prefix+Bulk("1-1")+"*2\r\n"+Bulk("payload")+"$16385\r\n"); }
+        if (mode==6) { Net.TcpSend(peer,"*1\r\n*2\r\n"+Bulk("wrong-key")+"*0\r\n"); }
+        const result=client.ReadStreamGroup("fixture","events","group","consumer",1,10,50);
+        if (mode==0) { Assert(result.Ok); AssertEq(result.Messages.Len(),1); AssertEq(result.Messages.Get(0).Id,"1-1"); AssertEq(Crypto.HexEncode(result.Messages.Get(0).Payload),"00ff807f"); }
+        else if (mode==1) { Assert(result.Ok); AssertEq(result.Code,"empty"); }
+        else if (mode==2) { Assert(!result.Ok&&!result.UnknownOutcome); AssertEq(result.Code,"group_missing"); }
+        else { Assert(!result.Ok&&result.UnknownOutcome); AssertEq(result.Messages.Len(),0); if (mode==7) { AssertEq(result.Code,"timeout"); } const closed=client.ReadStreamGroup("fixture","events","group","consumer",1,0,50); AssertEq(closed.Code,"connection_closed"); Assert(!closed.UnknownOutcome); }
+        client.Close(); const raw=Bytes.New(4096); var offset:int32=0; while (offset<raw.Len()) { const n=Net.TryTcpRecvInto(peer,raw,offset,raw.Len()-offset); if (n<=0) { break; } offset+=n; } const wire=raw.Slice(0,offset).AsString();
+        AssertEq(wire.Split("\r\n$10\r\nXREADGROUP\r\n").Len(),2); Assert(wire.Contains("\r\n$5\r\nBLOCK\r\n$2\r\n10\r\n")); Net.Close(peer); Net.Close(listener);
+    }
+}
+@Test
+fn StreamsAutoClaimDeletedAndOverlap() {
+    for mode in 0..2 {
+        const listener=Net.TcpListen("127.0.0.1:0"); const socket=Net.TcpConnect(Net.LocalAddr(listener)); const peer=Net.TcpAccept(listener); Net.SetTimeout(peer,1000);
+        const client=Redis.AdoptSocket(socket,65536,1000);
+        var deleted="2-1"; if (mode==1) { deleted="1-1"; }
+        Net.TcpSend(peer,"*3\r\n"+Bulk("0-0")+"*1\r\n*2\r\n"+Bulk("1-1")+"*2\r\n"+Bulk("payload")+Bulk("")+"*1\r\n"+Bulk(deleted));
+        const result=client.AutoClaimStream("fixture","events","group","consumer",10,"0-0",1,1000);
+        if (mode==0) { Assert(result.Ok); AssertEq(result.NextCursor,"0-0"); AssertEq(result.Messages.Len(),1); AssertEq(result.Messages.Get(0).Payload.Len(),0); AssertEq(result.DeletedIds.Get(0),"2-1"); }
+        else { Assert(!result.Ok&&result.UnknownOutcome); AssertEq(result.Messages.Len(),0); }
+        client.Close(); Net.Close(peer); Net.Close(listener);
+    }
+}

@@ -39,3 +39,6 @@ VM 测试 host 不导入 shell env，测试将 Lease.test.wang 中 Port/Prefix
 
 
 2026-12-29：旧声明迁移到 `const`；当前 Mac arm64 编译器严格 VM/native 各 10/10。未重新验证真实服务。
+
+
+2026-12-29：新增 TryPipeline，最多 64 条白名单命令，整体请求/响应限额、绝对传输截止时间；命令按序返回，单条 Redis 错误不改变其余结果。发送后故障标记 UnknownOutcome 并关闭，不能自动重试。Mac arm64 严格 VM/native 各 14/14，隔离本机 Redis 8.0.2 实际 VM/AOT 均通过；无事务、TLS 或跨平台生产验收结论。

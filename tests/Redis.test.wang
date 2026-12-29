@@ -124,3 +124,92 @@ fn LeaseInputRejectedWithoutSocket() {
     AssertEq(Net.TcpRecv(peer,128),"");
     Net.Close(peer); Net.Close(listener);
 }
+
+@Test
+fn PipelineOrderedRepliesAndServerError() {
+    var listener = Net.TcpListen("127.0.0.1:0");
+    var socket = Net.TcpConnect(Net.LocalAddr(listener));
+    var peer = Net.TcpAccept(listener);
+    Net.SetTimeout(peer, 1500);
+    var client = redis.AdoptSocket(socket, 4096, 1500);
+    var commands: List<[string]> = List.New();
+    commands.Push(["SET", "game:player", "茶"]);
+    commands.Push(["INCR", "game:player"]);
+    commands.Push(["GET", "game:player"]);
+    Net.TcpSend(peer, "+OK\r\n-ERR value is not an integer\r\n$3\r\n茶\r\n+PONG\r\n");
+    var result = client.TryPipeline(commands, 1000);
+    Assert(result.Ok); Assert(!result.UnknownOutcome);
+    AssertEq(result.Replies.Len(), 3);
+    AssertEq(Json.AsString(result.Replies.Get(0).Value), "OK");
+    Assert(result.Replies.Get(1).ServerError); Assert(!result.Replies.Get(1).Ok);
+    AssertEq(Json.AsString(result.Replies.Get(2).Value), "茶");
+    // Successfully consumed exactly three replies; ordinary sequential I/O works again.
+    AssertEq(client.Ping(), "PONG");
+    var expected = redis.RespEncode(commands.Get(0))+redis.RespEncode(commands.Get(1))+redis.RespEncode(commands.Get(2))+redis.RespEncode(["PING"]);
+    var wire = "";
+    while (wire.Len() < expected.Len()) { var chunk = Net.TcpRecv(peer, 1024); Assert(chunk != ""); wire += chunk; }
+    AssertEq(wire, expected);
+    client.Close(); Net.Close(peer); Net.Close(listener);
+}
+
+@Test
+fn PipelineAllOrNothingValidationAndNoModeChanges() {
+    var listener = Net.TcpListen("127.0.0.1:0");
+    var socket = Net.TcpConnect(Net.LocalAddr(listener));
+    var peer = Net.TcpAccept(listener);
+    Net.SetTimeout(peer, 1500);
+    var client = redis.AdoptSocket(socket, 4096, 1500);
+    var commands: List<[string]> = List.New();
+    commands.Push(["SET", "key", "value"]);
+    commands.Push(["CLIENT", "REPLY", "OFF"]);
+    var result = client.TryPipeline(commands, 1000);
+    Assert(!result.Ok); Assert(!result.UnknownOutcome); AssertEq(result.Replies.Len(), 0);
+    AssertEq(result.Error, "unsupported_pipeline_command");
+    commands.Clear(); commands.Push(["PING"]);
+    AssertEq(client.TryPipeline(commands, 0).Error, "invalid_timeout");
+    for i in 0..64 { commands.Push(["PING"]); }
+    AssertEq(client.TryPipeline(commands, 1000).Error, "invalid_command_count");
+    client.Close();
+    AssertEq(Net.TcpRecv(peer, 1024), "");
+    Net.Close(peer); Net.Close(listener);
+}
+
+@Test
+fn PipelinePartialTimeoutUnknownNoReplay() {
+    var listener = Net.TcpListen("127.0.0.1:0");
+    var socket = Net.TcpConnect(Net.LocalAddr(listener));
+    var peer = Net.TcpAccept(listener);
+    Net.SetTimeout(peer, 1500);
+    var client = redis.AdoptSocket(socket, 4096, 1500);
+    var commands: List<[string]> = List.New();
+    commands.Push(["SET", "key", "v"]); commands.Push(["INCR", "counter"]); commands.Push(["GET", "key"]);
+    Net.TcpSend(peer, "+OK\r\n:"); // one confirmed reply, then stalled frame
+    var started = Time.NowUs();
+    var result = client.TryPipeline(commands, 100);
+    var elapsed = Time.NowUs()-started;
+    Assert(!result.Ok); Assert(result.UnknownOutcome); AssertEq(result.Error, "timeout");
+    AssertEq(result.Replies.Len(), 1); AssertEq(Json.AsString(result.Replies.Get(0).Value), "OK");
+    Assert(elapsed >= 80000 && elapsed < 2000000);
+    AssertEq(client.TryCommand(["PING"]).Error, "connection_closed");
+    var expected = redis.RespEncode(commands.Get(0))+redis.RespEncode(commands.Get(1))+redis.RespEncode(commands.Get(2));
+    var wire = "";
+    while (true) { var chunk = Net.TcpRecv(peer, 1024); if (chunk == "") { break; } wire += chunk; }
+    AssertEq(wire, expected);
+    Net.Close(peer); Net.Close(listener);
+}
+
+@Test
+fn PipelineCumulativeReplyLimit() {
+    var listener = Net.TcpListen("127.0.0.1:0");
+    var socket = Net.TcpConnect(Net.LocalAddr(listener));
+    var peer = Net.TcpAccept(listener);
+    var client = redis.AdoptSocket(socket, 16, 1500);
+    var commands: List<[string]> = List.New();
+    commands.Push(["GET", "a"]); commands.Push(["GET", "b"]);
+    Net.TcpSend(peer, "$4\r\nabcd\r\n$4\r\nefgh\r\n");
+    var result = client.TryPipeline(commands, 1000);
+    Assert(!result.Ok); Assert(result.UnknownOutcome);
+    AssertEq(result.Replies.Len(), 1); AssertEq(Json.AsString(result.Replies.Get(0).Value), "abcd");
+    AssertEq(client.TryCommand(["PING"]).Error, "connection_closed");
+    Net.Close(peer); Net.Close(listener);
+}

@@ -22,16 +22,54 @@ pub class RedisClient {
             i += 1;
         }
         var data = RespEncode(args).AsBytes();
-        var offset: int32 = 0;
-        while (offset < data.Len()) {
-            var sent = Net.TcpSendBytes(self.handle, data.View().Sub(offset, data.Len()));
-            if (sent <= 0) { self.Close(); return Fail("send_failed"); }
-            offset += sent as int32;
-        }
-        var reader = new Reader { Socket: self.handle, OnSocket: true, Source: Bytes.New(0), Position: 0, Remaining: self.limit, Nodes: 4096 };
+        if (!SendWire(self.handle, data)) { self.Close(); return Fail("send_failed"); }
+        var reader = new Reader { Socket: self.handle, OnSocket: true, Source: Bytes.New(0), Position: 0, Remaining: self.limit, Nodes: 4096, DeadlineUs: 0, Poll: Bytes.New(0) };
         var result = ParseReply(reader, 0);
         if (!result.Ok && !result.ServerError) { self.Close(); }
         return result;
+    }
+
+    // One bounded pipeline: validate all commands before any byte is sent,
+    // preserve top-level server errors in order, never replay unknown outcomes.
+    pub fn TryPipeline(commands: List<[string]>, timeoutMs: int32) -> PipelineResult {
+        var replies: List<Reply> = List.New();
+        if (self.closed) { return PipelineFailure("connection_closed", false, replies); }
+        if (timeoutMs < 1 || timeoutMs > 60000) { return PipelineFailure("invalid_timeout", false, replies); }
+        if (commands.Len() < 1 || commands.Len() > 64) { return PipelineFailure("invalid_command_count", false, replies); }
+        var size: int64 = 0;
+        for i in 0..commands.Len() {
+            var args = commands.Get(i);
+            if (args.Len() < 1 || args.Len() > 4096) { return PipelineFailure("invalid_argument_count", false, replies); }
+            if (!PipelineAllowed(args[0])) { return PipelineFailure("unsupported_pipeline_command", false, replies); }
+            size += 24;
+            for j in 0..args.Len() {
+                size += args[j].AsBytes().Len()+24;
+                if (size > 1048576) { return PipelineFailure("request_limit", false, replies); }
+            }
+        }
+        var text = "";
+        for i in 0..commands.Len() { text += RespEncode(commands.Get(i)); }
+        var wire = text.AsBytes();
+        if (wire.Len() > 1048576) { return PipelineFailure("request_limit", false, replies); }
+        // The deadline begins at transport dispatch, after full local validation.
+        var deadline = Time.NowUs()+(timeoutMs as int64)*1000;
+        var poll = SocketPoll(self.handle);
+        Net.TcpSetNonblocking(self.handle, true);
+        if (!SendBounded(self.handle, wire, poll, deadline)) {
+            self.Close(); return PipelineFailure(TransportError(deadline, "send_failed"), true, replies);
+        }
+        // Cumulative byte and node budgets across all responses, not per reply.
+        var reader = new Reader { Socket: self.handle, OnSocket: true, Source: Bytes.New(0), Position: 0, Remaining: self.limit, Nodes: 4096, DeadlineUs: deadline, Poll: poll };
+        for i in 0..commands.Len() {
+            var reply = ParseReply(reader, 0);
+            if (!reply.Ok && !reply.ServerError) {
+                self.Close();
+                return PipelineFailure(TransportError(deadline, reply.Error), true, replies);
+            }
+            replies.Push(reply);
+        }
+        Net.TcpSetNonblocking(self.handle, false);
+        return new PipelineResult { Ok: true, UnknownOutcome: false, Error: "", Replies: replies };
     }
 
     pub fn Command(args: [string]) -> json {
@@ -167,6 +205,71 @@ pub fn AdoptSocket(socket: int64, limit: int32, timeoutMs: int32) -> RedisClient
     Net.SetTimeout(socket, timeoutMs);
     return new RedisClient { handle: socket, closed: false, limit: limit };
 }
+// Synchronous socket timeout semantics; checked I/O reports ordinary failures
+// rather than raising through the older trapping byte-window primitives.
+fn SendWire(socket: int64, data: bytes) -> bool {
+    var offset: int32 = 0;
+    while (offset < data.Len()) {
+        var sent = Net.TryTcpSendWindow(socket, data, offset, data.Len()-offset);
+        if (sent <= 0) { return false; }
+        offset += sent as int32;
+    }
+    return true;
+}
+fn SocketPoll(socket: int64) -> bytes {
+    var poll = Bytes.New(16);
+    var id = socket;
+    for i in 0..8 { poll[i] = (id%256) as int32; id = id/256; }
+    return poll;
+}
+fn TransportError(deadline: int64, code: string) -> string {
+    if (Time.NowUs() >= deadline) { return "timeout"; }
+    return code;
+}
+fn WaitSocket(poll: bytes, interest: int32, deadline: int64) -> bool {
+    poll[8] = interest;
+    while (Time.NowUs() < deadline) {
+        var remaining = deadline-Time.NowUs();
+        if (remaining <= 0) { return false; }
+        var wait = Math.Imin(1000,(remaining+999)/1000) as int32;
+        var ready = Net.TcpPoll(poll,0,1,wait);
+        if (ready < 0) { return false; }
+        if (ready > 0) {
+            var mask = poll[12];
+            if (mask >= 4 && (mask%(interest*2)) < interest) { return false; }
+            return Time.NowUs() < deadline;
+        }
+    }
+    return false;
+}
+fn SendBounded(socket: int64, data: bytes, poll: bytes, deadline: int64) -> bool {
+    var offset: int32 = 0;
+    while (offset < data.Len() && Time.NowUs() < deadline) {
+        var sent = Net.TryTcpSendWindow(socket,data,offset,data.Len()-offset);
+        if (sent == -1) { if (!WaitSocket(poll,2,deadline)) { return false; } continue; }
+        if (sent <= 0) { return false; }
+        offset += sent as int32;
+    }
+    return offset == data.Len();
+}
+fn PipelineAllowed(command: string) -> bool {
+    var c = command.ToUpper();
+    return c=="PING" || c=="GET" || c=="MGET" || c=="SET" || c=="MSET" ||
+        c=="DEL" || c=="EXISTS" || c=="INCR" || c=="INCRBY" || c=="DECR" || c=="DECRBY" ||
+        c=="HGET" || c=="HSET" || c=="HDEL" || c=="HEXISTS" ||
+        c=="LPUSH" || c=="RPUSH" || c=="LPOP" || c=="RPOP" || c=="LRANGE" || c=="LLEN" ||
+        c=="EXPIRE" || c=="PEXPIRE" || c=="TTL" || c=="PTTL" || c=="PUBLISH";
+}
+pub class PipelineResult {
+    Ok: bool;
+    UnknownOutcome: bool;
+    Error: string;
+    Replies: List<Reply>;
+}
+fn PipelineFailure(code: string, uncertain: bool, replies: List<Reply>) -> PipelineResult {
+    return new PipelineResult { Ok: false, UnknownOutcome: uncertain, Error: code, Replies: replies };
+}
+
 pub class Reply {
     Ok: bool;
     ServerError: bool;
@@ -186,6 +289,8 @@ class Reader {
     Position: int32;
     Remaining: int32;
     Nodes: int32;
+    DeadlineUs: int64;
+    Poll: bytes;
 }
 fn ReadInto(reader: Reader, dst: bytes) -> bool {
     if (dst.Len() > reader.Remaining) { return false; }
@@ -197,7 +302,12 @@ fn ReadInto(reader: Reader, dst: bytes) -> bool {
     } else {
         var offset: int32 = 0;
         while (offset < dst.Len()) {
-            var count = Net.TcpRecvInto(reader.Socket, dst, offset, dst.Len()-offset);
+            if (reader.DeadlineUs > 0 && Time.NowUs() >= reader.DeadlineUs) { return false; }
+            var count = Net.TryTcpRecvInto(reader.Socket, dst, offset, dst.Len()-offset);
+            if (count == -1 && reader.DeadlineUs > 0) {
+                if (!WaitSocket(reader.Poll,1,reader.DeadlineUs)) { return false; }
+                continue;
+            }
             if (count <= 0) { return false; }
             offset += count as int32;
         }
@@ -294,7 +404,7 @@ pub fn RespDecodeChecked(text: string, limit: int32) -> Reply {
     if (limit <= 0 || limit > 16777216) { return Fail("invalid_limit"); }
     var data = text.AsBytes();
     if (data.Len() > limit) { return Fail("reply_size_limit"); }
-    var reader = new Reader { Socket: -1, OnSocket: false, Source: data, Position: 0, Remaining: limit, Nodes: 4096 };
+    var reader = new Reader { Socket: -1, OnSocket: false, Source: data, Position: 0, Remaining: limit, Nodes: 4096, DeadlineUs: 0, Poll: Bytes.New(0) };
     var result = ParseReply(reader, 0);
     if ((result.Ok || result.ServerError) && reader.Position != data.Len()) { return Fail("trailing_bytes"); }
     return result;

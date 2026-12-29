@@ -1,0 +1,38 @@
+// Disposable Redis fixture: pass an explicitly allocated loopback port.
+// Never run against an existing database.
+import "../src/lib.wang" as redis;
+fn main() {
+    var args = Os.Args();
+    AssertEq(args.Len(), 1);
+    var client = redis.Connect("127.0.0.1", ParseI32(args.Get(0)));
+    var key = "wang-pipeline-fixture:value";
+    var counter = "wang-pipeline-fixture:counter";
+    var missing = "wang-pipeline-fixture:missing";
+    Assert(client.Del(key) >= 0); Assert(client.Del(counter) >= 0); Assert(client.Del(missing) >= 0);
+    var commands: List<[string]> = List.New();
+    commands.Push(["SET", key, "王"]);
+    commands.Push(["INCR", key]); // intentional server error, later replies still align
+    commands.Push(["GET", key]);
+    commands.Push(["MGET", key, missing]);
+    commands.Push(["INCR", counter]);
+    commands.Push(["INCRBY", counter, "9"]);
+    var result = client.TryPipeline(commands, 1500);
+    Assert(result.Ok); Assert(!result.UnknownOutcome); AssertEq(result.Replies.Len(), 6);
+    AssertEq(Json.AsString(result.Replies.Get(0).Value), "OK");
+    Assert(result.Replies.Get(1).ServerError); Assert(!result.Replies.Get(1).Ok);
+    AssertEq(Json.AsString(result.Replies.Get(2).Value), "王");
+    AssertEq(Json.AsString(Json.Get(result.Replies.Get(3).Value,"[0]")), "王");
+    AssertEq(Json.Type(Json.Get(result.Replies.Get(3).Value,"[1]")), "null");
+    AssertEq(Json.AsI64(result.Replies.Get(4).Value), 1);
+    AssertEq(Json.AsI64(result.Replies.Get(5).Value), 10);
+    var invalid: List<[string]> = List.New();
+    invalid.Push(["SET", missing, "bad"]);
+    invalid.Push(["SUBSCRIBE", "game"]);
+    var rejected = client.TryPipeline(invalid, 1000);
+    Assert(!rejected.Ok); Assert(!rejected.UnknownOutcome);
+    AssertEq(client.Exists(missing), 0);
+    AssertEq(client.Get(counter), "10");
+    AssertEq(client.Del(counter), 1); AssertEq(client.Del(key), 1);
+    client.Close();
+    Io.Println("real Redis pipeline ordered replies, server error and validation passed");
+}

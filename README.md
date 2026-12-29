@@ -102,3 +102,50 @@ by the verified local server port and per-run test prefix, then ran
 2026-12-29: canonical Wang `const` declaration migration. Current Mac arm64
 compiler passed strict VM/native targeted suites 10/10 each. Earlier live
 service receipts are unchanged; this is not a new live-service or TLS claim.
+
+## Bounded synchronous pipeline (2026-12-29)
+
+`client.TryPipeline(commands: List<[string]>, timeoutMs: int32)` validates
+all commands locally, sends one concatenated RESP2 batch, and reads ordered
+replies. It accepts 1–64 commands, up to 4,096 arguments each, a conservative
+1 MiB total encoded-request limit and a caller-selected 1–60000 ms monotonic
+transport deadline (starts after validation). The reply-byte limit adopted
+by the client and a 4,096-node structural limit apply to the **whole batch**.
+The successful pipeline restores ordinary blocking socket mode.
+
+Only one-response, non-streaming operations are accepted: PING, GET, MGET,
+SET, MSET, DEL, EXISTS, INCR/INCRBY, DECR/DECRBY, HGET/HSET/HDEL/HEXISTS,
+LPUSH/RPUSH/LPOP/RPOP/LRANGE/LLEN, EXPIRE/PEXPIRE/TTL/PTTL and PUBLISH.
+Commands that alter connection protocol, subscription mode, authentication or
+reply mode are not allowed in a pipeline. Argument shape is still checked by
+the server, so top-level Redis errors are normal ordered reply objects.
+
+```wang
+var commands: List<[string]> = List.New();
+commands.Push(["SET", "player:42:state", "online"]);
+commands.Push(["INCR", "game:joins"]);
+var batch = client.TryPipeline(commands, 1000);
+if (batch.Ok) {
+    // Check every Reply.Ok, since batch.Ok means all frames were read.
+    Assert(batch.Replies.Get(0).Ok);
+}
+```
+
+- `Ok=true` means all replies parsed, **not** that every operation succeeded.
+- A local prevalidation failure sends nothing and has `UnknownOutcome=false`.
+- A send/receive/framing/deadline failure after dispatch closes the socket,
+  returns the confirmed reply prefix and `UnknownOutcome=true` for unresolved
+  operations. Never replay a write automatically. Even confirmed server errors
+  do not roll back other commands. No transaction, durability, exactly-once,
+  duplex streaming, TLS or throughput guarantee. Relative to older APIs, raw
+  socket ownership/setup/connect can still trap; this is not universal recovery.
+
+Current Mac arm64 compiler: strict VM/native 14/14 each. Local TCP mock tests
+check ordered UTF-8/null/error frames, validation with zero writes, cumulative
+reply cap, 100 ms stalled partial reply with a confirmed prefix and exact one
+request sequence, fail-close. Separately, the standalone
+`integration/Pipeline.wang` passed VM and native AOT against a PID-verified
+disposable loopback-only Redis 8.0.2 process (16 MiB maxmemory, no persistence);
+process and owned build scratch removed. It verifies six actual responses
+including a server error, MGET null, INCR/INCRBY, and confirms a rejected batch
+performed no writes. No external/production Redis, Linux or TLS test.

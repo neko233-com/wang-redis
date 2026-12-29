@@ -3,7 +3,6 @@ name: wang-redis
 description: "Use bounded RESP2 local auth, Redis pipelines, checked transactions and single-primary coordination."
 ---
 
-<!-- wang-library-agent-skill:v1 -->
 # wang-redis
 
 Use the exact package API, not a guessed standard-library equivalent.
@@ -49,3 +48,5 @@ Use the exact package API, not a guessed standard-library equivalent.
 - Start with `wang check .`; run only the affected existing test group(s): `tests/BinaryPublish.test.wang`, `tests/FixedWindowQuota.test.wang`, `tests/IdempotencyStore.test.wang`, `tests/JobScript.test.wang`, `tests/MultiSubscription.test.wang`, `tests/NamedLease.test.wang`, `tests/Redis.test.wang`, `tests/SessionStore.test.wang`, `tests/Streams.test.wang`, `tests/Subscription.test.wang`, `tests/Transaction.test.wang`.
 - Example from repo root: `wang test tests/BinaryPublish.test.wang --strict -j 1` and `wang test tests/BinaryPublish.test.wang --strict --native -j 1`. These are commands, not new verification receipts. Use only the changed test group during development; use explicit synthetic/local service fixtures and remove only owned scratch processes/files.
 - If the checked compiler or dependency rejects older syntax, migrate intentionally with tests; never disable ownership to hide a diagnostic. Do not claim TLS, live service, platform or production acceptance beyond actual evidence.
+
+- Current bounded root factory source576630df, generic fresh owned wire not identity proof; same bounded engine, wire server_error redacted. Actual optional stock0 TLS child cached Redis7.4.12 private loopback and synthetic7/7 proof, exact installed lock972e85f0; see tls child skill. No raw command/automatic replay or TLS subscriber; local legacy explicitly separate.

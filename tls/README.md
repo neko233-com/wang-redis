@@ -30,7 +30,7 @@ Exact same-source v3 root/child two rows; reviewed public root source
 `576630df15364aa86f94143d0d2e4ee4221e226e` has strict factory mock and
 directly affected old local groups. Secure child source preflight strict
 6/330/47, stock0 Linux amd64 link and external private client guard passed.
-Actual exact cold TLS acceptance pending. Do not claim every root capability
+Actual exact cold TLS acceptance below. Do not claim every root capability
 has been independently live-tested over TLS until specific receipts exist.
 
 `scripts/RunNativeGate.sh` uses reviewed stock0 compiler and explicitly
@@ -38,3 +38,31 @@ reviewed independent peer/preparation, exact cached Redis7 ARM64 TLS-only
 disposable localhost namespace plus amd64 target client and synthetic
 independent wrong-trust/auth/uncertain peer. No host port/image pull/external
 Redis, user data or credentials; cleanup only owned scratch/container.
+
+## Actual official stock0 native receipt
+
+Exact root/TLS source `1b482044bf4b1f1aa427778a4f9532ccef9f50a3`, two-row
+v3 cold lock SHA256 `972e85f065a355f608e631205d24ddd8897550d142161d968dd256cd52714dab`
+unchanged. Strict6/330/47; frozen Wang1.0.10 compiler SHA256
+`f7ccb9242241c86021b59973947b904c161ef6453d13c1d9850f3309998db9c6`
+(public core8b3b3140), clean HOME/Git-only PATH, Git network disabled
+after acquisition, child CWANG0/empty PATH, no external archive/toolchain.
+Static Linux amd64 ELF SHA256
+`dbfa892cf76e9ec5442ab3b4fe648f3da26bdd0d79abcecc146da5471116d473`,
+independent offline Go peer SHA256
+`d4aadf8474826461bf8ccfed27bba358a419af7dd8096af5ab217630f50d6380`.
+
+Actual disposable cached Redis7.4.12 ARM64 TLS1.3-only, loopback shared
+dedicated network-none namespace, no host port/user DB or credentials.
+AArch64 Kiri host, Redis 0.5CPU/128MiB and independent amd64 target guest
+client1CPU/256MiB. Actual allowlisted pipeline and transaction, exact UTF8/
+missing null, binary Streams create/add/read/ACK and publish, arbitrary
+EVAL refused locally, ACL outside known server_error redacted versus
+unknown-close. Independent Redis CLI exact counter2, UTF8 text, one stream
+record/zero PEL. Independent synthetic TLS peer **7/7** wrong CA/name before
+AUTH, wrong AUTH redacted, lost/malformed response, before/after EXEC
+unknown semantics, no reconnect/replay. Owned server/client/scratch removed.
+Fixed jobs/session/quota/lease/idempotency share the same engine and earlier
+local targeted tests, but not separate live TLS operation receipts here.
+No remote Redis, cluster/failover/persistence, TLS subscription, other
+platforms, physical x64 throughput or exactly-once claim.

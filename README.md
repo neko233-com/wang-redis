@@ -354,4 +354,4 @@ fixed `server_error`; legacy explicitly local parser preserves historical
 server error text. Never log credential or request/response values. Targeted
 new mock and legacy parser/pipeline14 tests each VM/native stock0 passed.
 
-Optional [verified TLS child](tls/README.md) uses explicit compiler-owned stock0 raw TLS/no-ALPN, independent trust and mandatory verification before AUTH. Private bounded operation owner; legacy plaintext/subscription separate, no downgrade or replay. Source preflight strict/crosslink/private guard passed; actual cold TLS runtime pending.
+Optional [verified TLS child](tls/README.md) uses explicit compiler-owned stock0 raw TLS/no-ALPN, independent trust and mandatory verification before AUTH. Private bounded operation owner; legacy plaintext/subscription separate, no downgrade or replay. Source preflight plus actual official stock0 cold two-row installed TLS-only cached Redis7.4.12 and independent synthetic negative7/7 passed. Exact pipeline/transaction/binary Streams/ACK/publish/ACL, counter/text/one stream/zero PEL independent receipt. No user DB, physical x64 claim or TLS PubSub.

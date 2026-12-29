@@ -332,3 +332,18 @@ Actual Mac arm64 strict package/consumer + focused VM/native4/4 (raw XADD wire, 
 ## Explicit OS entropy
 
 For current verified desktop Wang, obtain every fresh opaque token/lease owner/idempotency owner with `Crypto.SecureRandomBytes(32)`; check Result before converting successful raw bytes to lowercase `Crypto.HexEncode` (64 characters). Failure is pre-dispatch, not an automatic operation retry. The storage API still accepts explicit tokens, does not log/generate them internally or grant authorization; never use UUID or seeded Random as a bearer. See [core entropy contract](https://github.com/neko233-com/wang-mig/blob/777b493dca33bd14e4bc3f81f96747f24d2e8d26/docs/secure-random.md).
+
+### Common bounded operation wire
+
+`TrustedRedisWireFactory.Open(absoluteDeadline)` supplies a fresh independent
+owned wire; the engine borrows the factory only during admission and applies
+fixed AUTH with the same absolute deadline. This generic embedding boundary
+is **not** certificate/remote verification. `ConnectOnTrustedWire` reuses the
+exact existing bounded pipeline/transaction/fixed job/session/quota/lease/
+idempotency/Streams/binary publish implementations and RESP parser, no user
+script path newly exposed. Legacy raw `TryCommand` explicitly refuses on a
+wire-backed owner; local plaintext and dedicated subscription/cancellation
+remain separate. Each operation has existing byte/node/deadline caps; unknown
+closes, no implicit retry or reconnect. New mock exact AUTH + pipeline/no
+replay1/1 and 33 directly affected prior local tests each VM/native stock0;
+strict ownership. No TLS verification claim at this root boundary.

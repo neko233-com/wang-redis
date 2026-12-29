@@ -1,0 +1,36 @@
+import "../src/lib.wang" as redis;
+class Wire implements redis.TrustedRedisWire{
+    private readonly incoming:bytes;private position:int32;private writes:int32;private closed:bool;
+    fn Ready()->bool{return !self.closed;}
+    fn Error()->string{return "mock_closed";}
+    fn ReadByte(deadline:int64)->int32{
+        if(self.closed||Time.NowUs()>=deadline||self.position>=self.incoming.Len()){return -1;}
+        const value=self.incoming[self.position];self.position+=1;return value;
+    }
+    fn ReadExact(count:int32,deadline:int64)->bytes{
+        if(self.closed||Time.NowUs()>=deadline||count<0||count>self.incoming.Len()-self.position){return Bytes.New(0);}
+        const data=self.incoming.Slice(self.position,self.position+count);self.position+=count;return data;
+    }
+    fn WriteAll(data:bytes,deadline:int64)->bool{
+        if(self.closed||Time.NowUs()>=deadline){return false;}
+        if(self.writes==0){AssertEq(data.AsString(),redis.RespEncode(["AUTH","fixture","synthetic"]));}
+        else if(self.writes==1){AssertEq(data.AsString(),redis.RespEncode(["PING"])+redis.RespEncode(["GET","none"]));}
+        else if(self.writes==2){AssertEq(data.AsString(),redis.RespEncode(["GET","lost"]));}
+        else{Assert(false);}
+        self.writes+=1;return true;
+    }
+    fn Close(){self.closed=true;}
+}
+class Factory implements redis.TrustedRedisWireFactory{
+    fn Open(deadline:int64)->redis.TrustedRedisWire{return new Wire{incoming:"+OK\r\n+PONG\r\n$-1\r\n".AsBytes(),position:0,writes:0,closed:false};}
+}
+@Test
+fn FreshOwnedWireAuthenticationAndUnknown(){
+    const factory:redis.TrustedRedisWireFactory=new Factory{};
+    const result=redis.ConnectOnTrustedWire(factory,"fixture","synthetic",1000,4096);Assert(result.Ok);
+    const client=result.Client;Assert(!client.TryCommand(["PING"]).Ok);
+    const ops:List<[string]> = List.New();ops.Push(["PING"]);ops.Push(["GET","none"]);
+    const reply=client.TryPipeline(ops,1000);Assert(reply.Ok&&!reply.UnknownOutcome);AssertEq(reply.Replies.Len(),2);AssertEq(Json.AsString(reply.Replies.Get(0).Value),"PONG");AssertEq(Json.Type(reply.Replies.Get(1).Value),"null");
+    const lost:List<[string]> = List.New();lost.Push(["GET","lost"]);const unknown=client.TryPipeline(lost,1000);Assert(!unknown.Ok&&unknown.UnknownOutcome);const again=client.TryPipeline(lost,1000);Assert(!again.Ok&&!again.UnknownOutcome);
+    client.Close();client.Close();
+}

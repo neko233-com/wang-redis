@@ -68,3 +68,7 @@ No remote Redis, cluster/failover/persistence, TLS subscription, other
 platforms, physical x64 throughput or exactly-once claim.
 
 Canonical migration: use `RedisTls` and exact same-source `Redis` dependency with compiler-owned `TlsRaw`. Current CWANG=0 primary local root+child strict ownership clean; native/real Redis receipts above remain historical exact source results.
+
+## Exact canonical installed source receipt
+
+Exact public source12e245c2157366ceee25e6de001748e82aaf1411 two-row same-source v3 lock1189fb0b118c6d5d5f633efdc8e47cd5885aa6d134620fcecadec4cb14495bd4 strict retirement19f2689 5/240/38 ownership clean, b7c9 actual synthetic invalid TLS predispatch refusal and no uncertain result, no live Redis.

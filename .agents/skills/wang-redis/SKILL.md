@@ -7,12 +7,12 @@ description: "Use bounded RESP2 local auth, Redis pipelines, checked transaction
 
 Use the exact package API, not a guessed standard-library equivalent.
 
-- Package: `wang-redis`, manifest version `0.1.0`, entry `src/lib.wang`.
-- Source revision: `576630df15364aa86f94143d0d2e4ee4221e226e` (reviewed source, not a release tag).
+- Package: `wang-redis`, manifest version `0.1.0`, entry `src/Lib.wang`.
+- Source revision: `12e245c2157366ceee25e6de001748e82aaf1411` (reviewed source, not a release tag).
 - Catalog source evidence: `577a8a657def6bc3d5d4efb11ad8da601aca0b9b` (historical proof may differ from the source revision).
 - Declared dependency aliases: none. Preserve a checked lock and the configured shared cache.
-- Read `wang.toml`, `src/lib.wang`, and `README.md` before implementing a consumer; exact signatures and limitations live there. Relative imports are case-sensitive.
-- For a new consumer, the named-ref descriptor is `redis = { git = "https://github.com/neko233-com/wang-redis", branch = "main" }` under `[dependencies]`. Verify the resolved commit against the source you reviewed and retain its exact lock. Import with `import redis;`. Do not silently update an existing lock.
+- Read `wang.toml`, `src/Lib.wang`, and `README.md` before implementing a consumer; exact signatures and limitations live there. Relative imports are case-sensitive.
+- For a new consumer, the named-ref descriptor is `Redis = { git = "https://github.com/neko233-com/wang-redis", branch = "main" }` under `[dependencies]`. Verify the resolved commit against the source you reviewed and retain its exact lock. Import with `import Redis;`. Do not silently update an existing lock.
 
 ## Choose the API
 
@@ -50,3 +50,5 @@ Use the exact package API, not a guessed standard-library equivalent.
 - If the checked compiler or dependency rejects older syntax, migrate intentionally with tests; never disable ownership to hide a diagnostic. Do not claim TLS, live service, platform or production acceptance beyond actual evidence.
 
 - Current bounded root factory source576630df, generic fresh owned wire not identity proof; same bounded engine, wire server_error redacted. Actual optional stock0 TLS child cached Redis7.4.12 private loopback and synthetic7/7 proof, exact installed lock972e85f0; see tls child skill. No raw command/automatic replay or TLS subscriber; local legacy explicitly separate.
+
+- Canonical current root source actual CWANG=0 b7c9c8a64b3e strict ownership and VM 34/34 local synthetic; no current live/server/native claim.

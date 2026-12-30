@@ -1,12 +1,12 @@
-import "../src/lib.wang" as redis;
+import "../src/Lib.wang" as Redis;
 fn main() {
     const args=Os.Args(); AssertEq(args.Len(),3);
     const endpoint=args[0]; const user=args[1]; const pass=args[2]; const channel="fixture:events";
-    const wrong=redis.ConnectLocalSubscribed(endpoint,user,pass+"wrong",channel,1000,1024);
+    const wrong=Redis.ConnectLocalSubscribed(endpoint,user,pass+"wrong",channel,1000,1024);
     AssertEq(wrong.State,"closed"); AssertEq(wrong.Error,"authentication_failed");
-    const publisher=redis.ConnectLocalAuthenticated(endpoint,user,pass,1000,4096); Assert(publisher.Ok);
+    const publisher=Redis.ConnectLocalAuthenticated(endpoint,user,pass,1000,4096); Assert(publisher.Ok);
     AssertEq(publisher.Client.Publish(channel,"not retained"),0);
-    const sub=redis.ConnectLocalSubscribed(endpoint,user,pass,channel,1000,1024); AssertEq(sub.State,"subscribed");
+    const sub=Redis.ConnectLocalSubscribed(endpoint,user,pass,channel,1000,1024); AssertEq(sub.State,"subscribed");
     const idle=sub.Receive(30); Assert(idle.Ok && idle.Kind=="idle" && sub.State=="subscribed");
     AssertEq(publisher.Client.Publish(channel,"英雄茶"),1);
     const text=sub.Receive(1000); Assert(text.Ok && text.Kind=="message" && text.Utf8); AssertEq(text.Payload.AsString(),"英雄茶");
@@ -20,10 +20,10 @@ fn main() {
     const queued=sub.Receive(1000); Assert(queued.Ok && queued.Kind=="message"); AssertEq(queued.Payload.AsString(),"before ack");
     const ack=sub.Receive(1000); Assert(ack.Ok && ack.Kind=="unsubscribed" && sub.State=="closed");
     const absent=publisher.Client.PublishBytesBounded(channel,Crypto.HexDecodeBytes("00ff"),1000); Assert(absent.Ok && absent.Subscribers==0);
-    const small=redis.ConnectLocalSubscribed(endpoint,user,pass,channel,1000,64); AssertEq(small.State,"subscribed");
+    const small=Redis.ConnectLocalSubscribed(endpoint,user,pass,channel,1000,64); AssertEq(small.State,"subscribed");
     AssertEq(publisher.Client.Publish(channel,"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"),1);
     const over=small.Receive(1000); Assert(!over.Ok && small.State=="closed" && over.Payload.Len()==0);
-    const fresh=redis.ConnectLocalSubscribed(endpoint,user,pass,channel,1000,1024); AssertEq(fresh.State,"subscribed");
+    const fresh=Redis.ConnectLocalSubscribed(endpoint,user,pass,channel,1000,1024); AssertEq(fresh.State,"subscribed");
     const noReplay=fresh.Receive(30); Assert(noReplay.Ok && noReplay.Kind=="idle");
     AssertEq(publisher.Client.Publish(channel,"fresh"),1); AssertEq(fresh.Receive(1000).Payload.AsString(),"fresh");
     const token=Cancel.WithTimeout(30);
@@ -32,7 +32,7 @@ fn main() {
     // One connection owns an exact set and partial unsubscribe, retaining
     // messages queued before each ACK and unaffected channels.
     var requested:List<string> = List.New(); requested.Push("fixture:a"); requested.Push("fixture:b"); requested.Push("fixture:c");
-    const multi=redis.ConnectLocalSubscribedMany(endpoint,user,pass,requested,1000,1024); AssertEq(multi.ActiveCount(),3);
+    const multi=Redis.ConnectLocalSubscribedMany(endpoint,user,pass,requested,1000,1024); AssertEq(multi.ActiveCount(),3);
     requested.Clear(); AssertEq(multi.ActiveCount(),3); Assert(multi.IsSubscribed("fixture:a") && multi.IsSubscribed("fixture:b") && multi.IsSubscribed("fixture:c"));
     Assert(!multi.BeginUnsubscribeChannels(["fixture:no"],1000).Ok);
     AssertEq(publisher.Client.PublishBytesBounded("fixture:b",Crypto.HexDecodeBytes("00ff78"),1000).Subscribers,1);
@@ -47,7 +47,7 @@ fn main() {
     const c=multi.Receive(1000); AssertEq(c.Channel,"fixture:c"); AssertEq(c.Payload.AsString(),"still here");
     Assert(multi.BeginUnsubscribe(1000).Ok); const final=multi.Receive(1000); Assert(final.Ok && final.Kind=="unsubscribed"); AssertEq(multi.ActiveCount(),0);
     var sixtyFour:List<string> = List.New(); for i in 0..64 { sixtyFour.Push("fixture:channel"+ToString(i)); }
-    const max=redis.ConnectLocalSubscribedMany(endpoint,user,pass,sixtyFour,2000,128); AssertEq(max.ActiveCount(),64);
+    const max=Redis.ConnectLocalSubscribedMany(endpoint,user,pass,sixtyFour,2000,128); AssertEq(max.ActiveCount(),64);
     AssertEq(publisher.Client.PublishBytesBounded("fixture:channel63",Crypto.HexDecodeBytes("0001ff"),1000).Subscribers,1);
     const message=max.Receive(1000); Assert(message.Ok && message.Channel=="fixture:channel63" && !message.Utf8); AssertEq(Crypto.HexEncode(message.Payload),"0001ff");
     Assert(max.BeginUnsubscribe(2000).Ok);

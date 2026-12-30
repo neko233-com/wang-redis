@@ -1,22 +1,22 @@
-import "../src/lib.wang" as redis;
+import "../src/Lib.wang" as Redis;
 
 @Test
 fn resp_encoder_uses_bulk_strings() {
-    AssertEq(redis.RespEncode(["PING"]), "*1\r\n$4\r\nPING\r\n");
-    AssertEq(redis.RespEncode(["GET", "player:1"]), "*2\r\n$3\r\nGET\r\n$8\r\nplayer:1\r\n");
+    AssertEq(Redis.RespEncode(["PING"]), "*1\r\n$4\r\nPING\r\n");
+    AssertEq(Redis.RespEncode(["GET", "player:1"]), "*2\r\n$3\r\nGET\r\n$8\r\nplayer:1\r\n");
 }
 
 @Test
 fn resp_decoder_handles_scalars() {
-    AssertEq(Json.AsString(redis.RespDecode("+OK\r\n")), "OK");
-    AssertEq(Json.AsI64(redis.RespDecode(":42\r\n")), 42);
-    AssertEq(Json.AsString(redis.RespDecode("$3\r\nbar\r\n")), "bar");
-    AssertEq(Json.Type(redis.RespDecode("$-1\r\n")), "null");
+    AssertEq(Json.AsString(Redis.RespDecode("+OK\r\n")), "OK");
+    AssertEq(Json.AsI64(Redis.RespDecode(":42\r\n")), 42);
+    AssertEq(Json.AsString(Redis.RespDecode("$3\r\nbar\r\n")), "bar");
+    AssertEq(Json.Type(Redis.RespDecode("$-1\r\n")), "null");
 }
 
 @Test
 fn resp_decoder_handles_arrays() {
-    const reply = redis.RespDecode("*2\r\n$3\r\nfoo\r\n:7\r\n");
+    const reply = Redis.RespDecode("*2\r\n$3\r\nfoo\r\n:7\r\n");
     AssertEq(Json.Type(reply), "array");
     AssertEq(Json.AsString(Json.Get(reply, "[0]")), "foo");
     AssertEq(Json.AsI64(Json.Get(reply, "[1]")), 7);
@@ -24,24 +24,24 @@ fn resp_decoder_handles_arrays() {
 
 @Test
 fn checked_decoder_rejects_bad_frames() {
-    Assert(!redis.RespDecodeChecked("$3\r\nabcxx", 1024).Ok);
-    Assert(!redis.RespDecodeChecked("$-2\r\n", 1024).Ok);
-    Assert(!redis.RespDecodeChecked("*-2\r\n", 1024).Ok);
-    Assert(!redis.RespDecodeChecked(":9223372036854775808\r\n", 1024).Ok);
-    Assert(!redis.RespDecodeChecked("+OK\r\n+EXTRA\r\n", 1024).Ok);
-    AssertEq(Json.Type(redis.RespDecodeChecked("*-1\r\n", 1024).Value), "null");
-    AssertEq(Json.AsI64(redis.RespDecodeChecked(":-9223372036854775808\r\n", 1024).Value), -9223372036854775807 - 1);
-    AssertEq(Json.AsString(redis.RespDecodeChecked("$3\r\n中\r\n", 1024).Value), "中");
+    Assert(!Redis.RespDecodeChecked("$3\r\nabcxx", 1024).Ok);
+    Assert(!Redis.RespDecodeChecked("$-2\r\n", 1024).Ok);
+    Assert(!Redis.RespDecodeChecked("*-2\r\n", 1024).Ok);
+    Assert(!Redis.RespDecodeChecked(":9223372036854775808\r\n", 1024).Ok);
+    Assert(!Redis.RespDecodeChecked("+OK\r\n+EXTRA\r\n", 1024).Ok);
+    AssertEq(Json.Type(Redis.RespDecodeChecked("*-1\r\n", 1024).Value), "null");
+    AssertEq(Json.AsI64(Redis.RespDecodeChecked(":-9223372036854775808\r\n", 1024).Value), -9223372036854775807 - 1);
+    AssertEq(Json.AsString(Redis.RespDecodeChecked("$3\r\n中\r\n", 1024).Value), "中");
 }
 
 @Test
 fn checked_decoder_enforces_limits() {
-    Assert(!redis.RespDecodeChecked("$1000000\r\n", 128).Ok);
-    Assert(!redis.RespDecodeChecked("*4097\r\n", 128).Ok);
+    Assert(!Redis.RespDecodeChecked("$1000000\r\n", 128).Ok);
+    Assert(!Redis.RespDecodeChecked("*4097\r\n", 128).Ok);
     var text = "";
     var i: int32 = 0;
     while (i < 40) { text += "*1\r\n"; i += 1; }
-    Assert(!redis.RespDecodeChecked(text + "+HI\r\n", 4096).Ok);
+    Assert(!Redis.RespDecodeChecked(text + "+HI\r\n", 4096).Ok);
 }
 
 @Test
@@ -50,13 +50,13 @@ fn socket_command_server_error_is_recoverable() {
     var socket = Net.TcpConnect(Net.LocalAddr(listener));
     var peer = Net.TcpAccept(listener);
     Net.SetTimeout(peer, 1500);
-    var client = redis.AdoptSocket(socket, 4096, 1500);
+    var client = Redis.AdoptSocket(socket, 4096, 1500);
     Net.TcpSend(peer, "-ERR bad operation\r\n+PONG\r\n");
     var error = client.TryCommand(["PING"]);
     Assert(!error.Ok); Assert(error.ServerError);
     AssertEq(error.Error, "ERR bad operation");
     AssertEq(client.Ping(), "PONG");
-    var expected = redis.RespEncode(["PING"]) + redis.RespEncode(["PING"]);
+    var expected = Redis.RespEncode(["PING"]) + Redis.RespEncode(["PING"]);
     var request = "";
     while (request.Len() < expected.Len()) {
         var part = Net.TcpRecv(peer, 1024);
@@ -73,7 +73,7 @@ fn socket_command_bulk_utf8_and_oversize() {
     var socket = Net.TcpConnect(Net.LocalAddr(listener));
     var peer = Net.TcpAccept(listener);
     Net.SetTimeout(peer, 1500);
-    var client = redis.AdoptSocket(socket, 128, 1500);
+    var client = Redis.AdoptSocket(socket, 128, 1500);
     Net.TcpSend(peer, "$3\r\n");
     Net.TcpSendHex(peer, "e4");
     Net.TcpSendHex(peer, "b8");
@@ -89,7 +89,7 @@ fn socket_command_bulk_utf8_and_oversize() {
 
 @Test
 fn null_empty_and_nested_arrays() {
-    var array = redis.RespDecodeChecked("*3\r\n$-1\r\n$0\r\n\r\n*1\r\n:7\r\n", 1024);
+    var array = Redis.RespDecodeChecked("*3\r\n$-1\r\n$0\r\n\r\n*1\r\n:7\r\n", 1024);
     Assert(array.Ok);
     AssertEq(Json.Type(Json.Get(array.Value,"[0]")), "null");
     AssertEq(Json.AsString(Json.Get(array.Value,"[1]")), "");
@@ -101,7 +101,7 @@ fn socket_command_rejects_binary_without_loss() {
     var listener = Net.TcpListen("127.0.0.1:0");
     var socket = Net.TcpConnect(Net.LocalAddr(listener));
     var peer = Net.TcpAccept(listener);
-    var client = redis.AdoptSocket(socket, 128, 1500);
+    var client = Redis.AdoptSocket(socket, 128, 1500);
     Net.TcpSendHex(peer, "24310d0aff0d0a");
     var reply = client.TryCommand(["GET", "key"]);
     Assert(!reply.Ok); AssertEq(reply.Error, "binary_value_unsupported");
@@ -114,12 +114,12 @@ fn LeaseInputRejectedWithoutSocket() {
     var listener = Net.TcpListen("127.0.0.1:0");
     var socket = Net.TcpConnect(Net.LocalAddr(listener));
     var peer = Net.TcpAccept(listener);
-    var client = redis.AdoptSocket(socket,128,1500);
-    Assert(!redis.AcquireLease(client,"same","same","owner-test-token-001",1000).Ok);
-    Assert(!redis.AcquireLease(client,"lease","fence","short",1000).Ok);
-    Assert(!redis.RenewLease(client,"lease","owner-test-token-001",0).Ok);
-    Assert(!redis.ReleaseLease(client,"","owner-test-token-001").Ok);
-    Assert(!redis.ClaimOnce(client,"key",86400001).Ok);
+    var client = Redis.AdoptSocket(socket,128,1500);
+    Assert(!Redis.AcquireLease(client,"same","same","owner-test-token-001",1000).Ok);
+    Assert(!Redis.AcquireLease(client,"lease","fence","short",1000).Ok);
+    Assert(!Redis.RenewLease(client,"lease","owner-test-token-001",0).Ok);
+    Assert(!Redis.ReleaseLease(client,"","owner-test-token-001").Ok);
+    Assert(!Redis.ClaimOnce(client,"key",86400001).Ok);
     client.Close();
     AssertEq(Net.TcpRecv(peer,128),"");
     Net.Close(peer); Net.Close(listener);
@@ -131,7 +131,7 @@ fn PipelineOrderedRepliesAndServerError() {
     var socket = Net.TcpConnect(Net.LocalAddr(listener));
     var peer = Net.TcpAccept(listener);
     Net.SetTimeout(peer, 1500);
-    var client = redis.AdoptSocket(socket, 4096, 1500);
+    var client = Redis.AdoptSocket(socket, 4096, 1500);
     var commands: List<[string]> = List.New();
     commands.Push(["SET", "game:player", "茶"]);
     commands.Push(["INCR", "game:player"]);
@@ -145,7 +145,7 @@ fn PipelineOrderedRepliesAndServerError() {
     AssertEq(Json.AsString(result.Replies.Get(2).Value), "茶");
     // Successfully consumed exactly three replies; ordinary sequential I/O works again.
     AssertEq(client.Ping(), "PONG");
-    var expected = redis.RespEncode(commands.Get(0))+redis.RespEncode(commands.Get(1))+redis.RespEncode(commands.Get(2))+redis.RespEncode(["PING"]);
+    var expected = Redis.RespEncode(commands.Get(0))+Redis.RespEncode(commands.Get(1))+Redis.RespEncode(commands.Get(2))+Redis.RespEncode(["PING"]);
     var wire = "";
     while (wire.Len() < expected.Len()) { var chunk = Net.TcpRecv(peer, 1024); Assert(chunk != ""); wire += chunk; }
     AssertEq(wire, expected);
@@ -158,7 +158,7 @@ fn PipelineAllOrNothingValidationAndNoModeChanges() {
     var socket = Net.TcpConnect(Net.LocalAddr(listener));
     var peer = Net.TcpAccept(listener);
     Net.SetTimeout(peer, 1500);
-    var client = redis.AdoptSocket(socket, 4096, 1500);
+    var client = Redis.AdoptSocket(socket, 4096, 1500);
     var commands: List<[string]> = List.New();
     commands.Push(["SET", "key", "value"]);
     commands.Push(["CLIENT", "REPLY", "OFF"]);
@@ -180,7 +180,7 @@ fn PipelinePartialTimeoutUnknownNoReplay() {
     var socket = Net.TcpConnect(Net.LocalAddr(listener));
     var peer = Net.TcpAccept(listener);
     Net.SetTimeout(peer, 1500);
-    var client = redis.AdoptSocket(socket, 4096, 1500);
+    var client = Redis.AdoptSocket(socket, 4096, 1500);
     var commands: List<[string]> = List.New();
     commands.Push(["SET", "key", "v"]); commands.Push(["INCR", "counter"]); commands.Push(["GET", "key"]);
     Net.TcpSend(peer, "+OK\r\n:"); // one confirmed reply, then stalled frame
@@ -191,7 +191,7 @@ fn PipelinePartialTimeoutUnknownNoReplay() {
     AssertEq(result.Replies.Len(), 1); AssertEq(Json.AsString(result.Replies.Get(0).Value), "OK");
     Assert(elapsed >= 80000 && elapsed < 2000000);
     AssertEq(client.TryCommand(["PING"]).Error, "connection_closed");
-    var expected = redis.RespEncode(commands.Get(0))+redis.RespEncode(commands.Get(1))+redis.RespEncode(commands.Get(2));
+    var expected = Redis.RespEncode(commands.Get(0))+Redis.RespEncode(commands.Get(1))+Redis.RespEncode(commands.Get(2));
     var wire = "";
     while (true) { var chunk = Net.TcpRecv(peer, 1024); if (chunk == "") { break; } wire += chunk; }
     AssertEq(wire, expected);
@@ -203,7 +203,7 @@ fn PipelineCumulativeReplyLimit() {
     var listener = Net.TcpListen("127.0.0.1:0");
     var socket = Net.TcpConnect(Net.LocalAddr(listener));
     var peer = Net.TcpAccept(listener);
-    var client = redis.AdoptSocket(socket, 16, 1500);
+    var client = Redis.AdoptSocket(socket, 16, 1500);
     var commands: List<[string]> = List.New();
     commands.Push(["GET", "a"]); commands.Push(["GET", "b"]);
     Net.TcpSend(peer, "$4\r\nabcd\r\n$4\r\nefgh\r\n");

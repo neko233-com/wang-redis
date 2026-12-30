@@ -66,3 +66,5 @@ Fixed jobs/session/quota/lease/idempotency share the same engine and earlier
 local targeted tests, but not separate live TLS operation receipts here.
 No remote Redis, cluster/failover/persistence, TLS subscription, other
 platforms, physical x64 throughput or exactly-once claim.
+
+Canonical migration: use `RedisTls` and exact same-source `Redis` dependency with compiler-owned `TlsRaw`. Current CWANG=0 primary local root+child strict ownership clean; native/real Redis receipts above remain historical exact source results.

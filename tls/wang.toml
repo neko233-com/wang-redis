@@ -4,4 +4,4 @@ version="0.1.0"
 entry="src/Lib.wang"
 description="Optional verified TLS-only authenticated bounded Redis operations"
 [dependencies]
-redis={git="https://github.com/neko233-com/wang-redis",branch="main"}
+Redis={git="https://github.com/neko233-com/wang-redis",branch="main"}

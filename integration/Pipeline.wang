@@ -1,10 +1,10 @@
 // Disposable Redis fixture: pass an explicitly allocated loopback port.
 // Never run against an existing database.
-import "../src/lib.wang" as redis;
+import "../src/Lib.wang" as Redis;
 fn main() {
     var args = Os.Args();
     AssertEq(args.Len(), 1);
-    var client = redis.Connect("127.0.0.1", ParseI32(args.Get(0)));
+    var client = Redis.Connect("127.0.0.1", ParseI32(args.Get(0)));
     var key = "wang-pipeline-fixture:value";
     var counter = "wang-pipeline-fixture:counter";
     var missing = "wang-pipeline-fixture:missing";

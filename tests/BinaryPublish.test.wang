@@ -1,4 +1,4 @@
-import "../src/lib.wang" as redis;
+import "../src/Lib.wang" as Redis;
 fn Exact(socket:int64,count:int32) -> string {
     const data=Bytes.New(count); var used:int32=0;
     while (used<count) { const n=Net.TryTcpRecvInto(socket,data,used,count-used); if (n<=0) { break; } used+=n; }
@@ -32,7 +32,7 @@ fn BoundedBinaryPublishExactWireReplyAndNoAutomaticReplay() {
         const addr:Channel<string> = Channel.Create(1); const done:Channel<int> = Channel.Create(1);
         wang func Peer(addr,done,mode);
         const socket=Net.TryTcpOpen(addr.Receive(),1000); Assert(socket>0);
-        const client=redis.AdoptSocket(socket,4096,1000);
+        const client=Redis.AdoptSocket(socket,4096,1000);
         const payload=Crypto.HexDecodeBytes("00ff78");
         if (mode==7) {
             const invalid=client.PublishBytesBounded("",payload,1000); Assert(!invalid.Ok && !invalid.UnknownOutcome);

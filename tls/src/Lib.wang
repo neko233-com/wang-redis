@@ -1,9 +1,9 @@
-// Optional verified raw TLS1.3 RESP2 transport, using compiler-owned tlsraw.
-import redis;
-import tlsraw;
+// Optional verified raw TLS1.3 RESP2 transport, using compiler-owned TlsRaw.
+import Redis;
+import TlsRaw;
 
-class SecureWire implements redis.TrustedRedisWire{
-    private readonly pipe:tlsraw.Pipe;
+class SecureWire implements Redis.TrustedRedisWire{
+    private readonly pipe:TlsRaw.Pipe;
     fn Ready()->bool{return self.pipe.IsVerified();}
     fn Error()->string{return self.pipe.LastError();}
     fn ReadByte(deadline:int64)->int32{
@@ -15,48 +15,48 @@ class SecureWire implements redis.TrustedRedisWire{
     fn WriteAll(data:bytes,deadline:int64)->bool{return self.pipe.WriteAll(data,deadline).Ok;}
     fn Close(){self.pipe.Close();}
 }
-class Factory implements redis.TrustedRedisWireFactory{
+class Factory implements Redis.TrustedRedisWireFactory{
     private readonly dial:string;private readonly name:string;private readonly ca:bytes;
-    fn Open(deadline:int64)->redis.TrustedRedisWire{
-        const pipe=tlsraw.Open(self.dial,self.name,self.ca,deadline);
+    fn Open(deadline:int64)->Redis.TrustedRedisWire{
+        const pipe=TlsRaw.Open(self.dial,self.name,self.ca,deadline);
         if(pipe.IsOpen()){const result=pipe.Upgrade(deadline);if(!result.Ok){pipe.Close();}}
         return new SecureWire{pipe:pipe};
     }
 }
 pub class Client{
-    private readonly client:redis.RedisClient;
+    private readonly client:Redis.RedisClient;
     private readonly admitted:bool;
     private readonly admissionError:string;
     pub fn Connected()->bool{return self.admitted&&!self.client.closed;}
     pub fn Error()->string{return self.admissionError;}
     pub fn Close(){self.client.Close();}
-    pub fn TryPipeline(commands:List<[string]>,timeoutMs:int32)->redis.PipelineResult{return self.client.TryPipeline(commands,timeoutMs);}
-    pub fn TryTransaction(commands:List<[string]>,timeoutMs:int32)->redis.TransactionResult{return self.client.TryTransaction(commands,timeoutMs);}
-    pub fn TryJobOperation(namespace:string,capacity:int32,maxAttempts:int32,operation:string,id:string,data:string,delay:int64,token:string,timeoutMs:int32)->redis.JobScriptResult{return self.client.TryJobOperation(namespace,capacity,maxAttempts,operation,id,data,delay,token,timeoutMs);}
-    pub fn CreateSession(namespace:string,token:string,payload:string,ttlMs:int64,timeoutMs:int32)->redis.SessionResult{return self.client.CreateSession(namespace,token,payload,ttlMs,timeoutMs);}
-    pub fn ReadSession(namespace:string,token:string,timeoutMs:int32)->redis.SessionResult{return self.client.ReadSession(namespace,token,timeoutMs);}
-    pub fn RevokeSession(namespace:string,token:string,timeoutMs:int32)->redis.SessionResult{return self.client.RevokeSession(namespace,token,timeoutMs);}
-    pub fn RotateSession(namespace:string,oldToken:string,newToken:string,maximumTtlMs:int64,timeoutMs:int32)->redis.SessionResult{return self.client.RotateSession(namespace,oldToken,newToken,maximumTtlMs,timeoutMs);}
-    pub fn ConsumeFixedWindowQuota(namespace:string,subject:string,limit:int32,windowMs:int64,cost:int32,timeoutMs:int32)->redis.QuotaResult{return self.client.ConsumeFixedWindowQuota(namespace,subject,limit,windowMs,cost,timeoutMs);}
-    pub fn AcquireNamedLease(namespace:string,subject:string,ownerToken:string,ttlMs:int64,timeoutMs:int32)->redis.NamedLeaseResult{return self.client.AcquireNamedLease(namespace,subject,ownerToken,ttlMs,timeoutMs);}
-    pub fn RenewNamedLease(namespace:string,subject:string,ownerToken:string,fence:string,ttlMs:int64,timeoutMs:int32)->redis.NamedLeaseResult{return self.client.RenewNamedLease(namespace,subject,ownerToken,fence,ttlMs,timeoutMs);}
-    pub fn ReleaseNamedLease(namespace:string,subject:string,ownerToken:string,fence:string,timeoutMs:int32)->redis.NamedLeaseResult{return self.client.ReleaseNamedLease(namespace,subject,ownerToken,fence,timeoutMs);}
-    pub fn ReserveRequest(namespace:string,requestKey:string,fingerprint:string,ownerToken:string,pendingTtlMs:int64,timeoutMs:int32)->redis.IdempotencyResult{return self.client.ReserveRequest(namespace,requestKey,fingerprint,ownerToken,pendingTtlMs,timeoutMs);}
-    pub fn InspectRequest(namespace:string,requestKey:string,fingerprint:string,timeoutMs:int32)->redis.IdempotencyResult{return self.client.InspectRequest(namespace,requestKey,fingerprint,timeoutMs);}
-    pub fn CompleteRequest(namespace:string,requestKey:string,fingerprint:string,ownerToken:string,fence:string,result:bytes,completedTtlMs:int64,timeoutMs:int32)->redis.IdempotencyResult{return self.client.CompleteRequest(namespace,requestKey,fingerprint,ownerToken,fence,result,completedTtlMs,timeoutMs);}
-    pub fn AddStreamBinary(namespace:string,stream:string,payload:bytes,timeoutMs:int32)->redis.StreamAddResult{return self.client.AddStreamBinary(namespace,stream,payload,timeoutMs);}
-    pub fn CreateStreamGroup(namespace:string,stream:string,group:string,fromBeginning:bool,timeoutMs:int32)->redis.StreamControlResult{return self.client.CreateStreamGroup(namespace,stream,group,fromBeginning,timeoutMs);}
-    pub fn ReadStreamGroup(namespace:string,stream:string,group:string,consumer:string,count:int32,blockMs:int32,timeoutMs:int32)->redis.StreamReadResult{return self.client.ReadStreamGroup(namespace,stream,group,consumer,count,blockMs,timeoutMs);}
-    pub fn AckStream(namespace:string,stream:string,group:string,ids:[string],timeoutMs:int32)->redis.StreamControlResult{return self.client.AckStream(namespace,stream,group,ids,timeoutMs);}
-    pub fn AutoClaimStream(namespace:string,stream:string,group:string,consumer:string,minimumIdleMs:int64,startId:string,count:int32,timeoutMs:int32)->redis.StreamReadResult{return self.client.AutoClaimStream(namespace,stream,group,consumer,minimumIdleMs,startId,count,timeoutMs);}
-    pub fn PublishBytesBounded(channel:string,payload:bytes,timeoutMs:int32)->redis.BinaryPublishResult{return self.client.PublishBytesBounded(channel,payload,timeoutMs);}
+    pub fn TryPipeline(commands:List<[string]>,timeoutMs:int32)->Redis.PipelineResult{return self.client.TryPipeline(commands,timeoutMs);}
+    pub fn TryTransaction(commands:List<[string]>,timeoutMs:int32)->Redis.TransactionResult{return self.client.TryTransaction(commands,timeoutMs);}
+    pub fn TryJobOperation(namespace:string,capacity:int32,maxAttempts:int32,operation:string,id:string,data:string,delay:int64,token:string,timeoutMs:int32)->Redis.JobScriptResult{return self.client.TryJobOperation(namespace,capacity,maxAttempts,operation,id,data,delay,token,timeoutMs);}
+    pub fn CreateSession(namespace:string,token:string,payload:string,ttlMs:int64,timeoutMs:int32)->Redis.SessionResult{return self.client.CreateSession(namespace,token,payload,ttlMs,timeoutMs);}
+    pub fn ReadSession(namespace:string,token:string,timeoutMs:int32)->Redis.SessionResult{return self.client.ReadSession(namespace,token,timeoutMs);}
+    pub fn RevokeSession(namespace:string,token:string,timeoutMs:int32)->Redis.SessionResult{return self.client.RevokeSession(namespace,token,timeoutMs);}
+    pub fn RotateSession(namespace:string,oldToken:string,newToken:string,maximumTtlMs:int64,timeoutMs:int32)->Redis.SessionResult{return self.client.RotateSession(namespace,oldToken,newToken,maximumTtlMs,timeoutMs);}
+    pub fn ConsumeFixedWindowQuota(namespace:string,subject:string,limit:int32,windowMs:int64,cost:int32,timeoutMs:int32)->Redis.QuotaResult{return self.client.ConsumeFixedWindowQuota(namespace,subject,limit,windowMs,cost,timeoutMs);}
+    pub fn AcquireNamedLease(namespace:string,subject:string,ownerToken:string,ttlMs:int64,timeoutMs:int32)->Redis.NamedLeaseResult{return self.client.AcquireNamedLease(namespace,subject,ownerToken,ttlMs,timeoutMs);}
+    pub fn RenewNamedLease(namespace:string,subject:string,ownerToken:string,fence:string,ttlMs:int64,timeoutMs:int32)->Redis.NamedLeaseResult{return self.client.RenewNamedLease(namespace,subject,ownerToken,fence,ttlMs,timeoutMs);}
+    pub fn ReleaseNamedLease(namespace:string,subject:string,ownerToken:string,fence:string,timeoutMs:int32)->Redis.NamedLeaseResult{return self.client.ReleaseNamedLease(namespace,subject,ownerToken,fence,timeoutMs);}
+    pub fn ReserveRequest(namespace:string,requestKey:string,fingerprint:string,ownerToken:string,pendingTtlMs:int64,timeoutMs:int32)->Redis.IdempotencyResult{return self.client.ReserveRequest(namespace,requestKey,fingerprint,ownerToken,pendingTtlMs,timeoutMs);}
+    pub fn InspectRequest(namespace:string,requestKey:string,fingerprint:string,timeoutMs:int32)->Redis.IdempotencyResult{return self.client.InspectRequest(namespace,requestKey,fingerprint,timeoutMs);}
+    pub fn CompleteRequest(namespace:string,requestKey:string,fingerprint:string,ownerToken:string,fence:string,result:bytes,completedTtlMs:int64,timeoutMs:int32)->Redis.IdempotencyResult{return self.client.CompleteRequest(namespace,requestKey,fingerprint,ownerToken,fence,result,completedTtlMs,timeoutMs);}
+    pub fn AddStreamBinary(namespace:string,stream:string,payload:bytes,timeoutMs:int32)->Redis.StreamAddResult{return self.client.AddStreamBinary(namespace,stream,payload,timeoutMs);}
+    pub fn CreateStreamGroup(namespace:string,stream:string,group:string,fromBeginning:bool,timeoutMs:int32)->Redis.StreamControlResult{return self.client.CreateStreamGroup(namespace,stream,group,fromBeginning,timeoutMs);}
+    pub fn ReadStreamGroup(namespace:string,stream:string,group:string,consumer:string,count:int32,blockMs:int32,timeoutMs:int32)->Redis.StreamReadResult{return self.client.ReadStreamGroup(namespace,stream,group,consumer,count,blockMs,timeoutMs);}
+    pub fn AckStream(namespace:string,stream:string,group:string,ids:[string],timeoutMs:int32)->Redis.StreamControlResult{return self.client.AckStream(namespace,stream,group,ids,timeoutMs);}
+    pub fn AutoClaimStream(namespace:string,stream:string,group:string,consumer:string,minimumIdleMs:int64,startId:string,count:int32,timeoutMs:int32)->Redis.StreamReadResult{return self.client.AutoClaimStream(namespace,stream,group,consumer,minimumIdleMs,startId,count,timeoutMs);}
+    pub fn PublishBytesBounded(channel:string,payload:bytes,timeoutMs:int32)->Redis.BinaryPublishResult{return self.client.PublishBytesBounded(channel,payload,timeoutMs);}
 }
 // Explicit independently trusted numeric IPv4:port and certificate name,
 // copied DER, no plaintext negotiation. Factory upgrades before root AUTH.
 pub fn ConnectVerified(dial:string,trustedName:string,caDer:bytes,username:string,password:string,timeoutMs:int32,limit:int32)->Client{
     var ca=Bytes.New(0);
-    if(limit>=1&&limit<=4194304&&tlsraw.ValidEndpoint(dial)&&tlsraw.ValidName(trustedName)&&caDer.Len()>=1&&caDer.Len()<=16384){ca=caDer.Slice(0,caDer.Len());}
-    const factory:redis.TrustedRedisWireFactory=new Factory{dial:dial,name:trustedName,ca:ca};
-    const auth=redis.ConnectOnTrustedWire(factory,username,password,timeoutMs,limit);
+    if(limit>=1&&limit<=4194304&&TlsRaw.ValidEndpoint(dial)&&TlsRaw.ValidName(trustedName)&&caDer.Len()>=1&&caDer.Len()<=16384){ca=caDer.Slice(0,caDer.Len());}
+    const factory:Redis.TrustedRedisWireFactory=new Factory{dial:dial,name:trustedName,ca:ca};
+    const auth=Redis.ConnectOnTrustedWire(factory,username,password,timeoutMs,limit);
     return new Client{client:auth.Client,admitted:auth.Ok,admissionError:auth.Error};
 }

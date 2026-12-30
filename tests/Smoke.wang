@@ -1,0 +1,16 @@
+import "../src/Lib.wang" as Redis;
+
+fn main() {
+    Io.Println(Redis.RespEncode(["GET", "player:1"]));
+    Io.Println(Redis.RespDecode("+OK\r\n"));
+    Io.Println(Redis.RespDecode(":42\r\n"));
+    Io.Println(Redis.RespDecode("$3\r\nbar\r\n"));
+
+    const reply = Redis.RespDecode("*2\r\n$3\r\nfoo\r\n:7\r\n");
+    Io.Println(Json.Type(reply));
+    Io.Println(Json.AsString(Json.Get(reply, "[0]")));
+    Io.Println(Json.AsI64(Json.Get(reply, "[1]")));
+
+    const err = Redis.RespDecode("-ERR no such key\r\n");
+    Io.Println(Json.AsString(err));
+}

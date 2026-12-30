@@ -1,4 +1,4 @@
-import "../src/Lib.wang" as redis;
+import "../src/Lib.wang" as Redis;
 
 fn Exact(socket:int64,count:int32) -> string {
     var data=Bytes.New(count);
@@ -18,14 +18,14 @@ fn TransactionPeer(address:Channel<string>,done:Channel<int>,mode:int32) {
     while (socket==-1 && Time.NowUs()<deadline) { Time.SleepMs(1); socket=Net.TcpAccept(listener); }
     if (socket<=0) { Net.Close(listener); done.Send(0); return; }
     Net.TcpSetNonblocking(socket,false); Net.SetTimeout(socket,2000);
-    const multi=redis.RespEncode(["MULTI"]);
+    const multi=Redis.RespEncode(["MULTI"]);
     if (Exact(socket,multi.AsBytes().Len())!=multi) { Net.Close(socket); Net.Close(listener); done.Send(0); return; }
     Net.TcpSend(socket,"+OK\r\n");
-    const queue=redis.RespEncode(["SET","x","y"]);
+    const queue=Redis.RespEncode(["SET","x","y"]);
     if (Exact(socket,queue.AsBytes().Len())!=queue) { Net.Close(socket); Net.Close(listener); done.Send(0); return; }
     if (mode==0) { Net.Close(socket); Net.Close(listener); done.Send(1); return; }
     Net.TcpSend(socket,"+QUEUED\r\n");
-    const exec=redis.RespEncode(["EXEC"]);
+    const exec=Redis.RespEncode(["EXEC"]);
     if (Exact(socket,exec.AsBytes().Len())!=exec) { Net.Close(socket); Net.Close(listener); done.Send(0); return; }
     if (mode==2) { Net.TcpSend(socket,"*2\r\n+OK\r\n+OK\r\n"); }
     if (mode==3) { Time.SleepMs(350); }
@@ -39,7 +39,7 @@ fn TransactionUnknownOnlyAfterExecAndNoPartialReply() {
         wang func TransactionPeer(address,done,mode);
         const endpoint=address.Receive();
         const socket=Net.TryTcpOpen(endpoint,1000); Assert(socket>0);
-        const client=redis.AdoptSocket(socket,4096,1000);
+        const client=Redis.AdoptSocket(socket,4096,1000);
         var commands:List<[string]> = List.New(); commands.Push(["SET","x","y"]);
         const result=client.TryTransaction(commands,200);
         Assert(!result.Ok && !result.Committed && result.Replies.Len()==0);

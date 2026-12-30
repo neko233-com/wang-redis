@@ -43,23 +43,23 @@ name = "wang-redis-tls-gate"
 version = "0.1.0"
 entry = "Main.wang"
 [dependencies]
-redis = { git = "https://github.com/neko233-com/wang-redis", branch = "main" }
-adapter = { git_package = { origin = "https://github.com/neko233-com/wang-redis", branch = "main", subdir = "tls" } }
+Redis = { git = "https://github.com/neko233-com/wang-redis", branch = "main" }
+RedisTls = { git_package = { origin = "https://github.com/neko233-com/wang-redis", branch = "main", subdir = "tls" } }
 MANIFEST
 env -u WANG_TLS_STATIC_ARCHIVE -u WANG_TLS_UNWIND_ARCHIVE python3 -B - "$WANG_GATE_COMPILER" "$scratch/app" "$pin" <<'PY'
 import os,signal,subprocess,sys,tomllib
 compiler,app,pin=sys.argv[1:]
-p=subprocess.Popen([compiler,"get",app,"--install","adapter","--commit",pin,"--reachable"],start_new_session=True)
+p=subprocess.Popen([compiler,"get",app,"--install","RedisTls","--commit",pin,"--reachable"],start_new_session=True)
 try: code=p.wait(timeout=60)
 except subprocess.TimeoutExpired:
  os.killpg(p.pid,signal.SIGKILL);p.wait();raise SystemExit(124)
 if code:raise SystemExit(code)
 with open(app+"/wang.lock","rb") as f: lock=tomllib.load(f)
 rows={r["name"]:r for r in lock["packages"]}
-assert lock["version"]==3 and set(rows)=={"redis","adapter"}
-assert all(rows[k]["commit"]==pin for k in ("redis","adapter"))
-assert rows["adapter"]["subdir"]=="tls"
-assert all(rows[k]["git"]=="https://github.com/neko233-com/wang-redis" for k in ("redis","adapter"))
+assert lock["version"]==3 and set(rows)=={"Redis","RedisTls"}
+assert all(rows[k]["commit"]==pin for k in ("Redis","RedisTls"))
+assert rows["RedisTls"]["subdir"]=="tls"
+assert all(rows[k]["git"]=="https://github.com/neko233-com/wang-redis" for k in ("Redis","RedisTls"))
 PY
 lock_hash="$(shasum -a256 "$scratch/app/wang.lock")"
 printf "exact v3 lock %s\n" "$lock_hash"

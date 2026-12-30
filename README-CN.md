@@ -118,3 +118,7 @@ subscribed；全部退订最后 `unsubscribed` 关闭。重复控制、非法子
 wire-backed pipeline/transaction 保留顺序和已知 server-error 区分，顶层服务端错误正文固定 redacted `server_error`；明确本地兼容解析器保留历史文本语义。不记录凭证或业务数据。新增 mock、原解析/pipeline14项各 VM/native 定向通过。
 
 可选 [verified TLS 子包](tls/README.md) 官方 stock0 raw TLS/no-ALPN，独立信任且 AUTH 前必须完成验证，私有有界操作所有者；明文/订阅兼容独立，无降级重放。严格预检及 stock0 冷安装实际 cached Redis7.4.12 TLS1.3-only 私有 loopback pipeline/transaction/二进制 Streams ACK/publish/ACL 通过；独立 CLI counter2/UTF8/1 stream/0 PEL，合成错误信任/AUTH/丢失/EXEC 前后7/7 无重放。v3 两行锁不变；AArch64 Kiri ARM64 Redis 与 amd64 目标 guest，非用户 DB/真实凭证/物理 x64 性能或 TLS PubSub 证明。
+
+## Canonical source migration / 规范源码
+
+Use `Redis` as code-visible alias, `src/Lib.wang` exact entry, and `RedisTls` for optional TLS child. Git origins and subdir are unchanged; lock one reviewed same-source commit. CWANG=0 Mac primary development compiler b7c9c8a64b3e: root strict ownership clean, local synthetic VM 34/34, optional TLS local same-candidate graph strict ownership clean (4 modules, 239 functions, 38 structs). No live Redis, current TLS peer or new platform claim for this source migration. Historical exact TLS-only peer receipts below/child README remain version-scoped.

@@ -4,7 +4,7 @@
 // lists, and PUBLISH. This is a protocol client, not a Redis server.
 // Native interpreter and AOT both use net.tcp_*; Wasm must not import it.
 
-import utf8;
+import Utf8;
 
 // Caller-owned wire factory is an explicit embedding boundary, not a
 // certificate or remote trust assertion. It returns a fresh independent
@@ -193,7 +193,7 @@ pub class RedisClient {
     fn SessionOperation(operation:string,namespace:string,token:string,newToken:string,payload:string,ttlMs:int64,timeoutMs:int32) -> SessionResult {
         if (self.closed) { return SessionFailure("connection_closed",false); }
         if (!ScopedIdentifier(namespace,96)||!OpaqueToken(token)||timeoutMs<1||timeoutMs>60000) { return SessionFailure("invalid_session",false); }
-        if (operation=="create" && (payload.AsBytes().Len()>16384||!utf8.valid(payload.AsBytes())||ttlMs<1||ttlMs>604800000)) { return SessionFailure("invalid_session",false); }
+        if (operation=="create" && (payload.AsBytes().Len()>16384||!Utf8.valid(payload.AsBytes())||ttlMs<1||ttlMs>604800000)) { return SessionFailure("invalid_session",false); }
         if (operation=="rotate" && (!OpaqueToken(newToken)||newToken==token||ttlMs<1||ttlMs>604800000)) { return SessionFailure("invalid_session",false); }
         const key=namespace+":session:"+Crypto.Sha256Hex(token);
         var args:[string]=["EVAL",SessionScript(),"1",key,operation,payload,ToString(ttlMs)];
@@ -305,7 +305,7 @@ pub class RedisClient {
         if (!self.wire.WriteAll(header.AsBytes(),deadline)||!self.wire.WriteAll(payload,deadline)||!self.wire.WriteAll("\r\n".AsBytes(),deadline)) { const code=TransportError(deadline,"stream_send_failed"); self.Close(); return StreamAddFailure(code,true); }
         const reader=new Reader { RedactErrors:self.handle<=0, Wire:self.wire,Socket:self.handle,OnSocket:true,Source:Bytes.New(0),Position:0,Remaining:Math.Imin(self.limit,1048576) as int32,Nodes:1024,DeadlineUs:deadline,Poll:new PollState{Data:Bytes.New(0)},One:Bytes.New(1) };
         const id=reader.StreamBulk(41);
-        if (!id.Ok || !utf8.valid(id.Data) || !ValidStreamId(id.Data.AsString(),false) || Time.NowUs()>=deadline) { const code=TransportError(deadline,"invalid_stream_reply"); self.Close(); return StreamAddFailure(code,true); }
+        if (!id.Ok || !Utf8.valid(id.Data) || !ValidStreamId(id.Data.AsString(),false) || Time.NowUs()>=deadline) { const code=TransportError(deadline,"invalid_stream_reply"); self.Close(); return StreamAddFailure(code,true); }
         self.EndBounded();
         return new StreamAddResult { Ok:true, UnknownOutcome:false, Code:"added", Id:id.Data.AsString() };
     }
@@ -452,7 +452,7 @@ pub class RedisClient {
     pub fn PublishBytesBounded(channel:string,payload:bytes,timeoutMs:int32) -> BinaryPublishResult {
         if (self.closed) { return BinaryPublishFailure("connection_closed",false,false); }
         const length=channel.AsBytes().Len();
-        if (timeoutMs<1 || timeoutMs>60000 || length<1 || length>1024 || !utf8.valid(channel.AsBytes())) { return BinaryPublishFailure("invalid_publish_limits",false,false); }
+        if (timeoutMs<1 || timeoutMs>60000 || length<1 || length>1024 || !Utf8.valid(channel.AsBytes())) { return BinaryPublishFailure("invalid_publish_limits",false,false); }
         const header="*3\r\n$7\r\nPUBLISH\r\n$"+ToString(length)+"\r\n"+channel+"\r\n$"+ToString(payload.Len())+"\r\n";
         if (payload.Len()>1048576-header.AsBytes().Len()-2) { return BinaryPublishFailure("request_limit",false,false); }
         const deadline=Time.NowUs()+(timeoutMs as int64)*1000;
@@ -646,7 +646,7 @@ fn JobToken(value:string) -> bool {
 fn ValidJobOperation(operation:string,id:string,data:string,delay:int64,token:string) -> bool {
     if (operation=="claim") { return id=="" && data=="" && token=="" && delay>=1 && delay<=86400000; }
     if (!ScopedIdentifier(id,128)) { return false; }
-    if (operation=="enqueue") { return token=="" && data.AsBytes().Len()<=16384 && utf8.valid(data.AsBytes()) && delay>=0 && delay<=604800000; }
+    if (operation=="enqueue") { return token=="" && data.AsBytes().Len()<=16384 && Utf8.valid(data.AsBytes()) && delay>=0 && delay<=604800000; }
     if (data!="") { return false; }
     if (operation=="forget") { return token=="" && delay==0; }
     if (!JobToken(token)) { return false; }
@@ -1256,7 +1256,7 @@ class Reader {
             if (value==13) {
                 if (self.ReadByte()!=10) { break; }
                 var raw=data.Slice(0,pos);
-                if (utf8.first_error(raw)>=0) { break; }
+                if (Utf8.first_error(raw)>=0) { break; }
                 return new Line { Ok:true, Text:raw.AsString() };
             }
             if (value==10) { break; }
@@ -1286,10 +1286,10 @@ class Reader {
         const messages:List<StreamMessage> = List.New(); const deleted:List<string> = List.New(); var previous="";
         for i in 0..count {
             if (self.StreamArraySize(self.ReadLine(),2,false)!=2) { return StreamReadFailure("invalid_stream_entry",true); }
-            const idData=self.StreamBulk(41); if (!idData.Ok||!utf8.valid(idData.Data)) { return StreamReadFailure("invalid_stream_id",true); }
+            const idData=self.StreamBulk(41); if (!idData.Ok||!Utf8.valid(idData.Data)) { return StreamReadFailure("invalid_stream_id",true); }
             const id=idData.Data.AsString(); if (!ValidStreamId(id,false)||(previous!=""&&!StreamIdBefore(previous,id))) { return StreamReadFailure("invalid_stream_id",true); } previous=id;
             if (self.StreamArraySize(self.ReadLine(),2,false)!=2) { return StreamReadFailure("invalid_stream_fields",true); }
-            const field=self.StreamBulk(7); if (!field.Ok||!utf8.valid(field.Data)||field.Data.AsString()!="payload") { return StreamReadFailure("invalid_stream_field",true); }
+            const field=self.StreamBulk(7); if (!field.Ok||!Utf8.valid(field.Data)||field.Data.AsString()!="payload") { return StreamReadFailure("invalid_stream_field",true); }
             const payload=self.StreamBulk(16384); if (!payload.Ok) { return StreamReadFailure("invalid_stream_payload",true); }
             messages.Push(new StreamMessage { Id:id, Payload:payload.Data });
         }
@@ -1300,19 +1300,19 @@ class Reader {
         const count=self.StreamArraySize(line,1,true);
         if (count==-1) { return StreamReadEmpty(); }
         if (count!=1||self.StreamArraySize(self.ReadLine(),2,false)!=2) { return StreamReadFailure("invalid_stream_reply",true); }
-        const name=self.StreamBulk(256); if (!name.Ok||!utf8.valid(name.Data)||name.Data.AsString()!=key) { return StreamReadFailure("invalid_stream_key",true); }
+        const name=self.StreamBulk(256); if (!name.Ok||!Utf8.valid(name.Data)||name.Data.AsString()!=key) { return StreamReadFailure("invalid_stream_key",true); }
         const entries=self.StreamEntries(maxCount); if (entries.Ok&&entries.Messages.Len()<1) { return StreamReadFailure("invalid_stream_entries",true); }
         return entries;
     }
     fn ParseStreamAutoClaim(maxCount:int32) -> StreamReadResult {
         const line=self.ReadLine(); if (line.Ok&&line.Text.StartsWith("-NOGROUP ")) { return StreamReadFailure("group_missing",false); }
         if (self.StreamArraySize(line,3,false)!=3) { return StreamReadFailure("invalid_claim_reply",true); }
-        const cursor=self.StreamBulk(41); if (!cursor.Ok||!utf8.valid(cursor.Data)||!ValidStreamId(cursor.Data.AsString(),true)) { return StreamReadFailure("invalid_claim_cursor",true); }
+        const cursor=self.StreamBulk(41); if (!cursor.Ok||!Utf8.valid(cursor.Data)||!ValidStreamId(cursor.Data.AsString(),true)) { return StreamReadFailure("invalid_claim_cursor",true); }
         const result=self.StreamEntries(maxCount); if (!result.Ok) { return result; }
         const count=self.StreamArraySize(self.ReadLine(),maxCount*10,false);
         if (count<0) { return StreamReadFailure("invalid_claim_deleted",true); }
         var previous=""; for i in 0..count {
-            const deleted=self.StreamBulk(41); if (!deleted.Ok||!utf8.valid(deleted.Data)) { return StreamReadFailure("invalid_claim_deleted",true); }
+            const deleted=self.StreamBulk(41); if (!deleted.Ok||!Utf8.valid(deleted.Data)) { return StreamReadFailure("invalid_claim_deleted",true); }
             const id=deleted.Data.AsString(); if (!ValidStreamId(id,false)||(previous!=""&&!StreamIdBefore(previous,id))) { return StreamReadFailure("invalid_claim_deleted",true); }
             for j in 0..result.Messages.Len() { if (result.Messages.Get(j).Id==id) { return StreamReadFailure("invalid_claim_deleted",true); } }
             previous=id; result.DeletedIds.Push(id);
@@ -1371,7 +1371,7 @@ class Reader {
             var bodyData=self.ReadExact(number.Value as int32);
             if (!bodyData.Ok || self.ReadByte()!=13 || self.ReadByte()!=10) { return Fail("invalid_bulk_payload"); }
             var data=bodyData.Data;
-            if (utf8.first_error(data) >= 0) { return Fail("binary_value_unsupported"); }
+            if (Utf8.first_error(data) >= 0) { return Fail("binary_value_unsupported"); }
             return new Reply { Ok: true, ServerError: false, Error: "", Value: Json.FromString(data.AsString()) };
         }
         if (number.Value > self.Nodes) { return Fail("reply_structure_limit"); }
@@ -1410,7 +1410,7 @@ class Reader {
             const byte=self.SubscriptionByte(token); if (byte<0 || byte==10) { break; }
             if (byte==13) {
                 if (self.SubscriptionByte(token)!=10) { break; }
-                const raw=data.Slice(0,pos); if (!utf8.valid(raw)) { break; }
+                const raw=data.Slice(0,pos); if (!Utf8.valid(raw)) { break; }
                 return new Line { Ok:true, Text:raw.AsString() };
             }
             data[pos]=byte; pos+=1;
@@ -1444,8 +1444,8 @@ class Reader {
         if (first<0) { return SubscriptionFrameFailure(Time.NowUs()>=self.DeadlineUs); }
         if (first!=42) { return SubscriptionFrameFailure(false); }
         const shape=self.SubscriptionLine(token); if (!shape.Ok || shape.Text!="3") { return SubscriptionFrameFailure(false); }
-        const kind=self.ReadSubscriptionBulk(16,token); if (!kind.Ok || !utf8.valid(kind.Data)) { return SubscriptionFrameFailure(false); }
-        const name=self.ReadSubscriptionBulk(1024,token); if (!name.Ok || !utf8.valid(name.Data)) { return SubscriptionFrameFailure(false); }
+        const kind=self.ReadSubscriptionBulk(16,token); if (!kind.Ok || !Utf8.valid(kind.Data)) { return SubscriptionFrameFailure(false); }
+        const name=self.ReadSubscriptionBulk(1024,token); if (!name.Ok || !Utf8.valid(name.Data)) { return SubscriptionFrameFailure(false); }
         const action=kind.Data.AsString(); const channel=name.Data.AsString();
         if (action=="message") {
             const body=self.ReadSubscriptionBulk(self.Remaining,token); if (!body.Ok) { return SubscriptionFrameFailure(false); }
@@ -1524,7 +1524,7 @@ pub class RedisSubscriber {
         const active=SubscriptionIndex(self.Channels,frame.Channel);
         if (active<0) { return self.FailEvent("subscription_identity_mismatch"); }
         if (frame.Kind=="message") {
-            const valid=utf8.valid(frame.Payload);
+            const valid=Utf8.valid(frame.Payload);
             return new SubscriptionEvent { Ok:true, Kind:"message", Error:"", Channel:frame.Channel, Payload:frame.Payload, Utf8:valid };
         }
         if (frame.Kind=="unsubscribe" && self.State=="unsubscribing") {
@@ -1578,7 +1578,7 @@ pub fn ConnectLocalSubscribedMany(address:string,username:string,password:string
     var active:List<string> = List.New();
     for i in 0..channels.Len() {
         const channel=channels.Get(i); const bytes=channel.AsBytes();
-        if (bytes.Len()<1 || bytes.Len()>1024 || !utf8.valid(bytes) || SubscriptionIndex(active,channel)>=0) { return SubscriberFailure("invalid_subscription_channels"); }
+        if (bytes.Len()<1 || bytes.Len()>1024 || !Utf8.valid(bytes) || SubscriptionIndex(active,channel)>=0) { return SubscriberFailure("invalid_subscription_channels"); }
         active.Push(channel);
     }
     const opened=OpenLocalAuthenticatedSocket(address,username,password,timeoutMs,frameLimit);

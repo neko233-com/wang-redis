@@ -1,10 +1,10 @@
-import adapter;
-import fs;
+import RedisTls;
+import FileSystem;
 fn main(){
-    const args=Os.Args();AssertEq(args.Len(),3);const mode=args[0];const dial=args[1];const ca=Crypto.HexDecodeBytes(fs.read_bytes(args[2]));
+    const args=Os.Args();AssertEq(args.Len(),3);const mode=args[0];const dial=args[1];const ca=Crypto.HexDecodeBytes(FileSystem.read_bytes(args[2]));
     var name="localhost";if(mode=="wrong_name"){name="wrong.fixture";}
     var password="synthetic-fixture-secret";if(mode=="wrong_auth"){password="wrong";}
-    const client=adapter.ConnectVerified(dial,name,ca,"fixture",password,1200,1048576);
+    const client=RedisTls.ConnectVerified(dial,name,ca,"fixture",password,1200,1048576);
     if(mode=="wrong_ca"||mode=="wrong_name"||mode=="wrong_auth"){
         Assert(!client.Connected());Assert(client.Error()!="");Assert(!client.Error().Contains("secret"));
         const ops:List<[string]> = List.New();ops.Push(["PING"]);const r=client.TryPipeline(ops,1000);Assert(!r.Ok&&!r.UnknownOutcome);

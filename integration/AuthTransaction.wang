@@ -1,14 +1,14 @@
-import "../src/Lib.wang" as redis;
+import "../src/Lib.wang" as Redis;
 
 fn main() {
     const args=Os.Args(); AssertEq(args.Len(),3);
     const endpoint=args[0]; const user=args[1]; const pass=args[2];
-    const denied=redis.ConnectLocalAuthenticated("127.0.0.2:6379",user,pass,100,4096);
+    const denied=Redis.ConnectLocalAuthenticated("127.0.0.2:6379",user,pass,100,4096);
     Assert(!denied.Ok); AssertEq(denied.Error,"local_endpoint_required");
-    const wrong=redis.ConnectLocalAuthenticated(endpoint,user,pass+"wrong",1000,4096);
+    const wrong=Redis.ConnectLocalAuthenticated(endpoint,user,pass+"wrong",1000,4096);
     Assert(!wrong.Ok); AssertEq(wrong.Error,"authentication_failed");
     Assert(!wrong.Client.TryCommand(["PING"]).Ok);
-    var auth=redis.ConnectLocalAuthenticated(endpoint,user,pass,1000,65536);
+    var auth=Redis.ConnectLocalAuthenticated(endpoint,user,pass,1000,65536);
     Assert(auth.Ok); const client=auth.Client; AssertEq(client.Ping(),"PONG");
     const key="fixture:counter";
     var batch:List<[string]> = List.New(); batch.Push(["SET",key,"1"]); batch.Push(["INCR",key]); batch.Push(["GET",key]);
@@ -34,12 +34,12 @@ fn main() {
     AssertEq(queueRejected.Error,"queue_rejected"); AssertEq(queueRejected.Replies.Len(),0);
     Assert(!client.TryCommand(["PING"]).Ok); client.Close();
     // Explicit fresh connection, no automatic retry.
-    const next=redis.ConnectLocalAuthenticated(endpoint,user,pass,1000,65536); Assert(next.Ok);
+    const next=Redis.ConnectLocalAuthenticated(endpoint,user,pass,1000,65536); Assert(next.Ok);
     const fresh=next.Client; AssertEq(fresh.Get(key),"2");
     // WATCH can be established separately by the owning caller; null EXEC
     // array means known optimistic abort, connection remains synchronized.
     Assert(fresh.TryCommand(["WATCH",key]).Ok);
-    const competitor=redis.ConnectLocalAuthenticated(endpoint,user,pass,1000,65536); Assert(competitor.Ok);
+    const competitor=Redis.ConnectLocalAuthenticated(endpoint,user,pass,1000,65536); Assert(competitor.Ok);
     Assert(competitor.Client.Set(key,"3")); competitor.Client.Close();
     var watched:List<[string]> = List.New(); watched.Push(["SET",key,"not-committed"]); watched.Push(["GET",key]); watched.Push(["PING"]);
     const abort=fresh.TryTransaction(watched,1000);

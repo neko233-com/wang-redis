@@ -1,4 +1,4 @@
-import "../src/lib.wang" as redis;
+import "../src/Lib.wang" as Redis;
 fn Exact(socket:int64,count:int32) -> string {
     const data=Bytes.New(count); var used:int32=0;
     while (used<count) { const n=Net.TryTcpRecvInto(socket,data,used,count-used); if (n<=0) { break; } used+=n; }
@@ -16,23 +16,23 @@ fn Peer(address:Channel<string>,done:Channel<int>,mode:int32) {
     while (socket==-1 && Time.NowUs()<deadline) { Time.SleepMs(1); socket=Net.TcpAccept(listener); }
     if (socket<=0) { Net.Close(listener); done.Send(0); return; }
     Net.TcpSetNonblocking(socket,false); Net.SetTimeout(socket,2000);
-    const auth=redis.RespEncode(["AUTH","u","synthetic"]); if (Exact(socket,auth.Len())!=auth) { Net.Close(socket); Net.Close(listener); done.Send(0); return; }
+    const auth=Redis.RespEncode(["AUTH","u","synthetic"]); if (Exact(socket,auth.Len())!=auth) { Net.Close(socket); Net.Close(listener); done.Send(0); return; }
     Net.TcpSend(socket,"+OK\r\n");
-    const sub=redis.RespEncode(["SUBSCRIBE","a","b","c"]); if (Exact(socket,sub.Len())!=sub) { Net.Close(socket); Net.Close(listener); done.Send(0); return; }
+    const sub=Redis.RespEncode(["SUBSCRIBE","a","b","c"]); if (Exact(socket,sub.Len())!=sub) { Net.Close(socket); Net.Close(listener); done.Send(0); return; }
     if (mode==1) { Net.TcpSend(socket,Ack("subscribe","a",1)+Ack("subscribe","b",3)); }
     else if (mode==2) { Net.TcpSend(socket,Ack("subscribe","a",1)+Msg("a","unexpected during admission")); }
     else {
         Net.TcpSend(socket,Ack("subscribe","a",1)+Ack("subscribe","b",2)+Ack("subscribe","c",3));
         if (mode==3) { Net.TcpSend(socket,Msg("other","wrong")); }
         else {
-            const request=redis.RespEncode(["UNSUBSCRIBE","b","a"]); if (Exact(socket,request.Len())!=request) { Net.Close(socket); Net.Close(listener); done.Send(0); return; }
+            const request=Redis.RespEncode(["UNSUBSCRIBE","b","a"]); if (Exact(socket,request.Len())!=request) { Net.Close(socket); Net.Close(listener); done.Send(0); return; }
             if (mode==4) { Net.TcpSend(socket,Ack("unsubscribe","b",1)); }
             else if (mode==5) { Net.TcpSend(socket,Ack("unsubscribe","a",2)); }
             else if (mode==6) { Net.TcpSend(socket,Ack("unsubscribe","b",2)+Msg("b","late")); }
             else if (mode==7) { Net.TcpSend(socket,Ack("unsubscribe","b",2)); Time.SleepMs(200); }
             else {
                 Net.TcpSend(socket,Msg("b","queued b")+Ack("unsubscribe","b",2)+Msg("c","remaining")+Msg("a","queued a")+Ack("unsubscribe","a",1));
-                const final=redis.RespEncode(["UNSUBSCRIBE","c"]); if (Exact(socket,final.Len())!=final) { Net.Close(socket); Net.Close(listener); done.Send(0); return; }
+                const final=Redis.RespEncode(["UNSUBSCRIBE","c"]); if (Exact(socket,final.Len())!=final) { Net.Close(socket); Net.Close(listener); done.Send(0); return; }
                 Net.TcpSend(socket,Ack("unsubscribe","c",0));
             }
         }
@@ -41,13 +41,13 @@ fn Peer(address:Channel<string>,done:Channel<int>,mode:int32) {
 }
 @Test
 fn MultiSubscriptionExactSetCountsOrderedPartialUnsubscribeAndCancellation() {
-    const duplicate=redis.ConnectLocalSubscribedMany("127.0.0.1:1","u","synthetic",["a","a"],100,1024); AssertEq(duplicate.Error,"invalid_subscription_channels");
+    const duplicate=Redis.ConnectLocalSubscribedMany("127.0.0.1:1","u","synthetic",["a","a"],100,1024); AssertEq(duplicate.Error,"invalid_subscription_channels");
     var tooMany:List<string> = List.New(); for i in 0..65 { tooMany.Push("c"+ToString(i)); }
-    const exceeded=redis.ConnectLocalSubscribedMany("127.0.0.1:1","u","synthetic",tooMany,100,1024); AssertEq(exceeded.Error,"invalid_subscription_limits");
+    const exceeded=Redis.ConnectLocalSubscribedMany("127.0.0.1:1","u","synthetic",tooMany,100,1024); AssertEq(exceeded.Error,"invalid_subscription_limits");
     for mode in [0,1,2,3,4,5,6,7] {
         const address:Channel<string> = Channel.Create(1); const done:Channel<int> = Channel.Create(1);
         wang func Peer(address,done,mode);
-        const sub=redis.ConnectLocalSubscribedMany(address.Receive(),"u","synthetic",["a","b","c"],1000,1024);
+        const sub=Redis.ConnectLocalSubscribedMany(address.Receive(),"u","synthetic",["a","b","c"],1000,1024);
         if (mode==1 || mode==2) { AssertEq(sub.State,"closed"); AssertEq(sub.Error,"invalid_subscription_ack"); }
         else {
             AssertEq(sub.ActiveCount(),3); Assert(sub.IsSubscribed("a") && sub.IsSubscribed("b") && sub.IsSubscribed("c"));

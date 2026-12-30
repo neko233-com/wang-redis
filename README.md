@@ -21,9 +21,9 @@ and a shared bounded streaming/offline parser. One caller per connection.
   close the connection; repeated `Close` is harmless.
 
 ```wang
-import redis;
+import Redis;
 fn main() {
-    var client = redis.Connect("127.0.0.1", 6379);
+    var client = Redis.Connect("127.0.0.1", 6379);
     Io.Println(client.Ping());
     client.Set("player:1", "Neko");
     Io.Println(client.Get("player:1"));
@@ -60,11 +60,11 @@ before mutating; a stale owner cannot delete or renew another owner's lease.
 
 ```wang
 var owner = "caller-provided-unique-token";
-var lease = redis.AcquireLease(client, "game:player:lease", "game:player:fence", owner, 30000);
+var lease = Redis.AcquireLease(client, "game:player:lease", "game:player:fence", owner, 30000);
 if (lease.Ok && lease.Acquired) {
     // Downstream write must reject fencing values lower than its last accepted value.
     // ...
-    var released = redis.ReleaseLease(client, "game:player:lease", owner);
+    var released = Redis.ReleaseLease(client, "game:player:lease", owner);
 }
 ```
 
@@ -189,7 +189,7 @@ no replay, resume, delivery confirmation, at-least-once or exactly-once.
 Reconnect explicitly and resynchronize authoritative game state yourself.
 
 ```wang
-const sub = redis.ConnectLocalSubscribed("127.0.0.1:6379", user, password, "game:events", 1000, 65536);
+const sub = Redis.ConnectLocalSubscribed("127.0.0.1:6379", user, password, "game:events", 1000, 65536);
 if (sub.State == "subscribed") {
     const event = sub.ReceiveWithCancellation(500, token);
     if (event.Ok && event.Kind == "message" && event.Utf8) {
@@ -355,3 +355,7 @@ server error text. Never log credential or request/response values. Targeted
 new mock and legacy parser/pipeline14 tests each VM/native stock0 passed.
 
 Optional [verified TLS child](tls/README.md) uses explicit compiler-owned stock0 raw TLS/no-ALPN, independent trust and mandatory verification before AUTH. Private bounded operation owner; legacy plaintext/subscription separate, no downgrade or replay. Source preflight plus actual official stock0 cold two-row installed TLS-only cached Redis7.4.12 and independent synthetic negative7/7 passed. Exact pipeline/transaction/binary Streams/ACK/publish/ACL, counter/text/one stream/zero PEL independent receipt. No user DB, physical x64 claim or TLS PubSub.
+
+## Canonical source migration / 规范源码
+
+Use `Redis` as code-visible alias, `src/Lib.wang` exact entry, and `RedisTls` for optional TLS child. Git origins and subdir are unchanged; lock one reviewed same-source commit. CWANG=0 Mac primary development compiler b7c9c8a64b3e: root strict ownership clean, local synthetic VM 34/34, optional TLS local same-candidate graph strict ownership clean (4 modules, 239 functions, 38 structs). No live Redis, current TLS peer or new platform claim for this source migration. Historical exact TLS-only peer receipts below/child README remain version-scoped.
